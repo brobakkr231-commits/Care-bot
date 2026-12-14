@@ -1,0 +1,9 @@
+Premium Emoji (v5.1)
+- Source: Emoji_Premium.json (hot-reloaded). Buttons: icon_custom_emoji_id. Text: <tg-emoji>.
+- Telegram only shows them when the bot OWNER (account that created the bot in @BotFather) has an active
+  Telegram Premium subscription (or the bot has a Fragment username). If not, Telegram silently ignores them.
+- The bot now detects that automatically and keeps normal emoji (nothing disappears). Admin Panel shows the status;
+  /emoji test gives the verdict; it re-checks every 10 minutes, so it starts working as soon as Premium is active.
+- Admin Panel -> Premium Emoji ON/OFF, /emoji list|test|on|off|reload|clear.
+- If you used /emoji in v4, run: /emoji clear all
+- Keep your existing .env (not included in the ZIP).
