@@ -56,7 +56,8 @@ SHOP = _env("SHOP_NAME") or "Care Shop"
 DB = _env("DB_PATH") or str(BASE / "shop.db")
 
 # Main menu buttons
-B_ACC, B_PROD, B_SUP = "🧑‍🚀 គណនី", "🛒 ផលិតផល", "💬 Chat Admin"
+B_ACC, B_PROD, B_SUP = "🧑‍🚀 គណនី", "🛒 ផលិតផល", "✈️ Support"
+B_CHAT = "💬 Chat Admin"
 B_DEP, B_ORD, B_HELP = "💲 បញ្ចូលទឹកប្រាក់", "🏪 ការបញ្ជាទិញ", "📖 របៀបប្រើប្រាស់"
 B_ADM = "⚙️ Admin Panel"
 B_LANG = "🌐 ភាសា / Language"
@@ -316,6 +317,7 @@ async def show(cq, text, markup=None, photo=None):
 def main_kb(uid):
     rows = [[KeyboardButton(text=B_ACC), KeyboardButton(text=B_PROD)],
             [KeyboardButton(text=B_SUP)],
+            [KeyboardButton(text=B_CHAT)],
             [KeyboardButton(text=B_DEP), KeyboardButton(text=B_ORD)],
             [KeyboardButton(text=B_HELP)],
             [KeyboardButton(text=B_LANG)]]
@@ -1223,6 +1225,17 @@ async def help_(m: Message, state: FSMContext):
 
 @user_router.message(T(B_SUP))
 async def sup(m: Message, state: FSMContext):
+    await reset(m, state)
+    rows = [[("💬 Live Chat", "live")]]
+    if contact_url():
+        rows.append([("Contact Admin", contact_url())])
+    rows.append([("🏠 ម៉ឺនុយមេ", "home")])
+    await m.answer(card("✈️ Support", "", "💬 ជជែកជាមួយ Admin តាម <b>Live Chat</b> — អត្ថបទ រូបភាព និងសារសំឡេង។",
+                        "Order ទៅដល់ Admin ដោយស្វ័យប្រវត្តិ។"), reply_markup=kb(rows))
+
+
+@user_router.message(T(B_CHAT))
+async def chat_admin(m: Message, state: FSMContext):
     await reset(m, state)
     SUPPORT.add(m.from_user.id)
     rows = []
