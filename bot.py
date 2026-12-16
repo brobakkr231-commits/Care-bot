@@ -1851,7 +1851,7 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
             except Exception:
                 pass
         await show(cq, *view_orders())
-    elif act == "deps":elif act == "deps":
+    elif act == "deps":
         await show(cq, *view_deps())
     elif act in ("dok", "dno"):
         d = await resolve_deposit(cq.bot, i, act == "dok")
