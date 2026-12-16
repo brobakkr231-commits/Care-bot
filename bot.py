@@ -1057,7 +1057,8 @@ async def notify_order(oid, pid):
             return
         tgt = f"\n🎮 Roblox: <b>{esc(o['target'])}</b> · ID <code>{esc(o['target_id'])}</code>" if o["target"] else ""
         manual = o_status(o) == "pending"
-        mk = kb([([("✅ Delivered", f"od:{oid}", "success")] if manual else []) + [("💬 Chat", f"sr:{o['user_id']}")]])
+        mk = kb([([("✅ Delivered", f"od:{oid}", "success")] if manual else [])
+                 + [("⚙️ Status", f"a:ost:{oid}"), ("💬 Chat", f"sr:{o['user_id']}")]])
         await notify("order", card(f"🛒 New order #{oid}" + (" · ⏳ to deliver" if manual else ""), f"📦 {esc(o['product'])}",
                                    f"💵 {usd(o['price'])}", f"👤 {who_id(o['user_id'])}") + tgt, markup=mk)
         if pid and not manual and stock_n(pid) == 0:
@@ -1075,7 +1076,7 @@ def order_line(o):
 
 
 async def deliver_order(bot, oid):
-    """Admin marks a manual order as delivered -> ask the customer to confirm. None = nothing to do."""
+    """Admin marks a manual order as delivered without requiring customer confirmation."""
     with closing(_conn()) as c, c:
         n = c.execute("UPDATE orders SET status='delivered', upd=datetime('now') WHERE id=? AND status='pending'",
                       (oid,)).rowcount
@@ -1083,18 +1084,14 @@ async def deliver_order(bot, oid):
         return None
     o = db("SELECT * FROM orders WHERE id=?", (oid,), one=True)
     try:
-        await bot.send_message(o["user_id"], card(f"📦 ការបញ្ជាទិញ #{oid} ដឹកជូនរួចរាល់", f"📦 {esc(o['product'])}",
-                                                  *( [f"🎮 {esc(o['target'])}"] if o["target"] else []), "",
-                                                  "សូមពិនិត្យ ហើយបញ្ជាក់ថាអ្នកបានទទួលហើយ 👇"),
-                               reply_markup=kb([[("✅ ទទួលបានហើយ", f"rc:{oid}", "success"),
-                                                 ("⚠️ មិនទាន់ទទួល", f"rp:{oid}", "danger")],
-                                                [("💬 Chat", f"oc:{oid}")]]))
+        await bot.send_message(o["user_id"],
+                               card(f"🧾 Order #{oid}", f"📦 {esc(o['product'])}", ST_LABEL["delivered"]),
+                               reply_markup=kb([[("💬 Chat Admin", "live")]]))
     except Exception as e:
         logging.warning("cannot tell customer %s about order %s: %s", o["user_id"], oid, e)
     bg(notify("delivered", card(f"📦 Order #{oid} delivered", f"📦 {esc(o['product'])}", f"👤 {who_id(o['user_id'])}"),
               admins=False))
     return o
-
 
 async def roblox_lookup(name):
     """Roblox username -> {'id','name','display','avatar'} | None when no such user. Raises on network problems."""
@@ -1213,9 +1210,7 @@ async def orders(m: Message, state: FSMContext):
         cur += part
     chunks.append(cur)
     todo = [o for o in rows if o_status(o) in ("pending", "delivered", "problem")][:5]
-    btns = [([("💬 #" + str(o["id"]), f"oc:{o['id']}")]
-             + ([(f"✅ #{o['id']} ទទួលបានហើយ", f"rc:{o['id']}", "success")] if o_status(o) in ("delivered", "problem") else []))
-            for o in todo]
+    btns = [[("💬 #" + str(o["id"]), f"oc:{o['id']}")] for o in todo]
     for i, c in enumerate(chunks):
         await m.answer(c, reply_markup=kb(btns) if btns and i == len(chunks) - 1 else None)
 
@@ -1393,9 +1388,9 @@ async def finish_buy(cq: CallbackQuery, state: FSMContext, pid, target=None, tar
                             *tgt, "", "Admin នឹងបញ្ជូនជូនឆាប់ៗ", "អ្នកនឹងទទួលបានសារជូនដំណឹងនៅពេលរួចរាល់ 🔔"),
                    kb([[("💬 Chat", f"oc:{oid}")], [("🛒 ទិញបន្ត", "cats")]]))
     else:
-        await show(cq, card("✅ ទិញជោគជ័យ!", f"<code>{esc(content)}</code>", *tgt, "", "📥 រក្សាទុកក្នុង 🏪 ការបញ្ជាទិញ",
-                            "សូមបញ្ជាក់ថាបានទទួល 👇"),
-                   kb([[("✅ ទទួលបានហើយ", f"rc:{oid}", "success"), ("💬 Chat", f"oc:{oid}")], [("🛒 ទិញបន្ត", "cats")]]))
+        await show(cq, card("✅ ទិញជោគជ័យ!", f"<code>{esc(content)}</code>", *tgt, "",
+                            "📥 រក្សាទុកក្នុង 🏪 ការបញ្ជាទិញ", ST_LABEL["delivered"]),
+                   kb([[("💬 Chat Admin", "live")], [("🛒 ទិញបន្ត", "cats")]]))
     bg(notify_order(oid, pid))
 
 
@@ -1422,22 +1417,14 @@ def _own_order(cq, oid):
 
 @shop_router.callback_query(F.data.startswith("rc:"))
 async def order_received(cq: CallbackQuery):
+    if cq.from_user.id not in ADMINS:
+        return await ack(cq, "ស្ថានភាព order កំណត់ដោយ Admin", show_alert=True)
     oid = int(cq.data[3:])
-    o = _own_order(cq, oid)
+    o = db("SELECT * FROM orders WHERE id=?", (oid,), one=True)
     if not o:
         return await ack(cq, "រកមិនឃើញ")
-    if o_status(o) == "pending":
-        return await ack(cq, "⏳ Admin មិនទាន់ដឹកជូនទេ", show_alert=True)
-    if o_status(o) != "received":
-        run("UPDATE orders SET status='received', upd=datetime('now') WHERE id=?", (oid,))
-        bg(notify("received", card(f"✅ Order #{oid} received", f"📦 {esc(o['product'])}", f"👤 {who(cq.from_user)}"),
-                  admins=True))
-    try:
-        await cq.message.edit_reply_markup(reply_markup=kb([[("✅ បានបញ្ជាក់ទទួល", "noop")], [("🛒 ទិញបន្ត", "cats")]]))
-    except Exception:
-        pass
-    await ack(cq, "✅ អរគុណ!")
-
+    run("UPDATE orders SET status='received', upd=datetime('now') WHERE id=?", (oid,))
+    await ack(cq, "✅ Status set to received")
 
 async def _open_order_chat(cq, state, oid, o, intro):
     await state.clear()
@@ -1463,9 +1450,9 @@ async def order_problem(cq: CallbackQuery, state: FSMContext):
     o = _own_order(cq, oid)
     if not o:
         return await ack(cq, "រកមិនឃើញ")
-    run("UPDATE orders SET status='problem', upd=datetime('now') WHERE id=? AND status!='received'", (oid,))
-    bg(notify("problem", card(f"⚠️ Order #{oid} — customer has not received it", f"📦 {esc(o['product'])}",
-                              f"👤 {who(cq.from_user)}"), markup=kb([[("💬 Chat", f"sr:{cq.from_user.id}:{oid}")]])))
+    bg(notify("problem", card(f"⚠️ Customer reported an issue on Order #{oid}", f"📦 {esc(o['product'])}",
+                              f"👤 {who(cq.from_user)}"),
+              markup=kb([[("💬 Chat", f"sr:{cq.from_user.id}:{oid}")]])))
     await _open_order_chat(cq, state, oid, o, "⚠️ បានជូនដំណឹង Admin — សូមសរសេរសារ")
     await ack(cq)
 
@@ -1570,7 +1557,7 @@ ASK = {"qr": "💳 Send the payment QR photo (or - to remove)",
        "ban": "🖼 ផ្ញើរូប banner (ឬ - ដើម្បីលុប)", "note": "📌 ផ្ញើ Note under ID (ឬ - ដើម្បីលុប)",
        "pban": "🖼 ផ្ញើរូបភាពផលិតផល (ឬ - ដើម្បីលុប)",
        "pnew": "➕ ផ្ញើ៖ <code>ឈ្មោះ | តម្លៃ | ការពិពណ៌នា</code>", "pprice": "💵 ផ្ញើតម្លៃថ្មី",
-       "pstock": "📥 ផ្ញើ stock — មួយបន្ទាត់ = មួយ item (account/code)",
+       "pstock": "📥 ផ្ញើ stock — មួយបន្ទាត់ = មួយ item (account/code) ឬផ្ញើតែ <code>Unlimited</code> ដើម្បីបើក stock គ្មានកំណត់ (admin ដឹកជូនដោយដៃ)",
        "bal": "💰 ផ្ញើ៖ <code>user_id ចំនួន</code> ឧ. <code>123456 5.5</code> (អាចដាក់ដក)",
        "bc": "📢 ផ្ញើសារដែលចង់ broadcast", "set": "📝 ផ្ញើអត្ថបទថ្មី"}
 
@@ -1664,10 +1651,9 @@ def view_orders():
              for o in rows] or ["(no orders yet)"]
     lines.append("")
     lines.append("⏳ waiting for delivery · 📦 delivered · ✅ received · ⚠️ problem")
-    btns = [[(f"✅ Delivered #{o['id']}", f"a:odone:{o['id']}", "success"), (f"💬 #{o['id']}", f"sr:{o['user_id']}:{o['id']}")]
-            for o in rows if o_status(o) == "pending"][:6]
+    btns = [[(f"⚙️ Status #{o['id']}", f"a:ost:{o['id']}"),
+             (f"💬 #{o['id']}", f"sr:{o['user_id']}:{o['id']}")] for o in rows]
     return card("🧾 Orders", *lines), kb(btns + [[("⬅️ Panel", "a:panel")]])
-
 
 def view_deps():
     rows = db("SELECT d.*, u.username, u.name FROM deposits d LEFT JOIN users u ON u.id=d.user_id "
@@ -1737,10 +1723,10 @@ def prod_menu(pid):
     return txt, kb([[("💵 Price", f"a:pprice:{pid}"), ("📥 Add stock", f"a:pstock:{pid}")],
                     [(f"🔎 Check username: {'ON' if x['check_mode'] else 'OFF'}", f"a:pchk:{pid}",
                       "success" if x["check_mode"] else "primary")],
-                    [(f"🚚 Delivery: {'MANUAL' if x['manual'] else 'AUTO'}", f"a:pman:{pid}")],
+                    [(f"♾️ Unlimited stock: {'ON' if x['manual'] else 'OFF'}", f"a:pman:{pid}",
+                      "success" if x["manual"] else "primary")],
                     [("🖼 Picture", f"a:pban:{pid}"), ("🔓 Show / 🔒 Hide", f"a:ptog:{pid}")],
                     [("🗑 Delete", f"a:pdel:{pid}", "danger")], [("⬅️ Back", f"a:cat:{x['cat_id']}")]]), x["banner"]
-
 
 @admin_router.callback_query(F.data.startswith("od:"), IS_ADMIN)
 async def order_deliver(cq: CallbackQuery):
@@ -1749,11 +1735,11 @@ async def order_deliver(cq: CallbackQuery):
     if not o:
         return await ack(cq, "Already delivered", show_alert=True)
     try:
-        await cq.message.edit_reply_markup(reply_markup=kb([[("✅ Delivered", "noop")],
+        await cq.message.edit_reply_markup(reply_markup=kb([[("⚙️ Status", f"a:ost:{oid}")],
                                                             [("💬 Chat", f"sr:{o['user_id']}:{oid}")]]))
     except Exception:
         pass
-    await ack(cq, "✅ Delivered — customer asked to confirm")
+    await ack(cq, "✅ Delivered — admin controls the order status")
 
 
 @admin_router.message(T(B_ADM), IS_ADMIN)
@@ -1835,7 +1821,37 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
         await show(cq, *view_cfg())
     elif act == "ords":
         await show(cq, *view_orders())
-    elif act == "deps":
+    elif act == "ost":
+        o = db("SELECT * FROM orders WHERE id=?", (i,), one=True)
+        if not o:
+            return await ack(cq, "Order not found", show_alert=True)
+        cur = o_status(o)
+        choices = [
+            [("⏳ Pending" + (" ✓" if cur == "pending" else ""), f"a:oset:{i}:pending"),
+             ("📦 Delivered" + (" ✓" if cur == "delivered" else ""), f"a:oset:{i}:delivered")],
+            [("✅ Received" + (" ✓" if cur == "received" else ""), f"a:oset:{i}:received"),
+             ("⚠️ Problem" + (" ✓" if cur == "problem" else ""), f"a:oset:{i}:problem")],
+            [("⬅️ Orders", "a:ords")]]
+        await show(cq, card(f"🧾 Order #{i}", f"📦 {esc(o['product'])}",
+                            f"Current status: {ST_LABEL[cur]}"), kb(choices))
+    elif act == "oset":
+        new_status = p[3] if len(p) > 3 else ""
+        if new_status not in ST_LABEL:
+            return await ack(cq, "Invalid status", show_alert=True)
+        o = db("SELECT * FROM orders WHERE id=?", (i,), one=True)
+        if not o:
+            return await ack(cq, "Order not found", show_alert=True)
+        previous = o_status(o)
+        run("UPDATE orders SET status=?, upd=datetime('now') WHERE id=?", (new_status, i))
+        if previous != new_status:
+            try:
+                await cq.bot.send_message(o["user_id"],
+                    card(f"🧾 Order #{i}", f"📦 {esc(o['product'])}", ST_LABEL[new_status]),
+                    reply_markup=kb([[("💬 Chat Admin", "live")]]))
+            except Exception:
+                pass
+        await show(cq, *view_orders())
+    elif act == "deps":elif act == "deps":
         await show(cq, *view_deps())
     elif act in ("dok", "dno"):
         d = await resolve_deposit(cq.bot, i, act == "dok")
@@ -1876,7 +1892,7 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
         await show(cq, t, k, banner)
     elif act == "odone":
         o = await deliver_order(cq.bot, i)
-        await ack(cq, "✅ Delivered — customer asked to confirm" if o else "Already delivered")
+        await ack(cq, "✅ Delivered — admin controls the order status" if o else "Already delivered")
         await show(cq, *view_orders())
     elif act == "nt":
         await show(cq, *view_nt())
@@ -1938,9 +1954,21 @@ async def adm_input(m: Message, state: FSMContext):
             run("UPDATE products SET price=? WHERE id=?", (round(price, 2), i)); back = f"a:prod:{i}"
         elif act == "pstock":
             lines = [s.strip() for s in t.splitlines() if s.strip()]
-            for s in lines:
-                run("INSERT INTO stock(product_id,content) VALUES(?,?)", (i, s))
-            msg, back = f"✅ បន្ថែម {len(lines)} items", f"a:prod:{i}"
+            unlimited = {"unlimited", "infinite", "infinity", "∞"}
+            if any(s.casefold() in unlimited for s in lines):
+                if len(lines) != 1:
+                    raise ValueError("unlimited must be the only line")
+                run("DELETE FROM stock WHERE product_id=? AND lower(trim(content)) IN "
+                    "('unlimited','infinite','infinity','∞')", (i,))
+                run("UPDATE products SET manual=1 WHERE id=?", (i,))
+                msg = "♾️ Unlimited stock enabled — orders will be delivered manually by Admin."
+            else:
+                if not lines:
+                    raise ValueError("stock")
+                for s in lines:
+                    run("INSERT INTO stock(product_id,content) VALUES(?,?)", (i, s))
+                msg = f"✅ Added {len(lines)} items"
+            back = f"a:prod:{i}"
         elif act == "pban":
             fid = m.photo[-1].file_id if m.photo else None
             run("UPDATE products SET banner=? WHERE id=?", (fid, i)); back = f"a:prod:{i}"
