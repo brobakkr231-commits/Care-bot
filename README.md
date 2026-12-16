@@ -1,7 +1,10 @@
-# Care Shop — Telegram shop bot (aiogram 3 + SQLite + Mini App)
+# Care Shop — Telegram shop bot (aiogram 3 + SQLite)
 
 Single file: `bot.py` (+ `Emoji_Premium.json`). Run: `pip install -U -r requirements.txt` then `python bot.py`.
 Copy `.env.example` to `.env` (or keep your old `.env`) and set `BOT_TOKEN`, `ADMIN_IDS`.
+
+## Hosting
+Deploy this as a long-running worker using the included `Dockerfile` (it starts `python bot.py`). Set `BOT_TOKEN` and `ADMIN_IDS` as environment variables in your hosting provider; keep the real `.env` out of the ZIP and source control. For persistent SQLite data, mount a persistent disk at `/data` and set `DB_PATH=/data/shop.db`. Run only one bot instance because it uses long polling.
 
 ## What's new in v5
 - **Premium emoji everywhere** — icons come from `Emoji_Premium.json` (hot-reloaded, no restart). Buttons get a real
@@ -32,7 +35,6 @@ its ID, or forward a message from it.
 ## Notes
 - Texts you edit in Settings → Texts have a Khmer and an English version; English customers see the English one
   (or the built-in English default when none is set).
-- The Mini App page is still Khmer only.
 - Errors are logged to the console; customers see a short message and the bot keeps running.
 
 ## Orders, username check, alerts (v5.1)
@@ -48,5 +50,5 @@ its ID, or forward a message from it.
 - **Notifications** — Settings → Notifications: choose, per channel and for admin DMs, which alerts are sent:
   new orders, delivered, received, problem, deposit requests/approved/rejected, out of stock, balance changes,
   new customers, support messages (text). Deposit requests and support chats always reach admins (they have buttons).
-- Products that need a username can only be bought in the bot (the Mini App shows a hint).
+- Products that need a username can only be bought in the bot.
 - Roblox lookup uses Roblox's public API (needs outbound internet from your server).

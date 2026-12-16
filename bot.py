@@ -1,8 +1,5 @@
-"""Care Shop — All-in-one Telegram Shop Bot + Mini App (merged single file)."""
+"""Care Shop — Telegram shop bot (merged single file)."""
 import asyncio
-import base64
-import hashlib
-import hmac
 import html
 import json
 import logging
@@ -13,10 +10,8 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
-from urllib.parse import parse_qsl
 
 import aiohttp
-from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
@@ -31,10 +26,9 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
-    MenuButtonWebApp,
+    MenuButtonDefault,
     Message,
     ReplyKeyboardMarkup,
-    WebAppInfo,
 )
 
 try:
@@ -58,22 +52,13 @@ TOKEN = _env("BOT_TOKEN")
 ADMINS = {int(x) for x in re.findall(r"-?\d+", _env("ADMIN_IDS"))}
 ENV_ADMINS = set(ADMINS)  # admins added in the panel are stored in the DB
 IS_ADMIN = F.func(lambda ev: bool(ev.from_user) and ev.from_user.id in ADMINS)
-WEBAPP = _env("WEBAPP_URL")
 SHOP = _env("SHOP_NAME") or "Care Shop"
 DB = _env("DB_PATH") or str(BASE / "shop.db")
-try:
-    PORT = int(_env("PORT", "8080"))
-except ValueError:
-    PORT = 8080
-INDEX = BASE / "webapp" / "index.html"
-
-# Embedded fallback for webapp/index.html so main.py works completely standalone
-_EMBEDDED_INDEX_HTML = base64.b64decode("PCFET0NUWVBFIGh0bWw+CjxodG1sIGxhbmc9ImttIj4KPGhlYWQ+CjxtZXRhIGNoYXJzZXQ9InV0Zi04Ij4KPG1ldGEgbmFtZT0idmlld3BvcnQiIGNvbnRlbnQ9IndpZHRoPWRldmljZS13aWR0aCwgaW5pdGlhbC1zY2FsZT0xLCB2aWV3cG9ydC1maXQ9Y292ZXIiPgo8dGl0bGU+e3tTSE9QfX08L3RpdGxlPgo8c2NyaXB0IHNyYz0iaHR0cHM6Ly90ZWxlZ3JhbS5vcmcvanMvdGVsZWdyYW0td2ViLWFwcC5qcyI+PC9zY3JpcHQ+CjxzdHlsZT4KOnJvb3R7LS1iZzojMGYxMTE1Oy0tY2FyZDojMWExZDI0Oy0tdGV4dDojZjJmNGY4Oy0tbXV0ZWQ6IzhiOTNhMzstLWFjY2VudDojM2I4MmY2Oy0tb2s6IzIyYzU1ZTstLWJhZDojZWY0NDQ0Oy0tbGluZTojMmEyZjNhfQpAbWVkaWEgKHByZWZlcnMtY29sb3Itc2NoZW1lOmxpZ2h0KXs6cm9vdHstLWJnOiNmNGY2ZmE7LS1jYXJkOiNmZmY7LS10ZXh0OiMxNDE3MWM7LS1tdXRlZDojNmI3MjgwOy0tbGluZTojZTVlN2VifX0KKntib3gtc2l6aW5nOmJvcmRlci1ib3g7bWFyZ2luOjA7LXdlYmtpdC10YXAtaGlnaGxpZ2h0LWNvbG9yOnRyYW5zcGFyZW50fQpib2R5e2ZvbnQtZmFtaWx5OiJOb3RvIFNhbnMgS2htZXIiLCJLaG1lciBPUyIsc3lzdGVtLXVpLHNhbnMtc2VyaWY7YmFja2dyb3VuZDp2YXIoLS1iZyk7Y29sb3I6dmFyKC0tdGV4dCk7cGFkZGluZzowIDEycHggODBweDtwYWRkaW5nLXRvcDplbnYoc2FmZS1hcmVhLWluc2V0LXRvcCl9CmhlYWRlcntwb3NpdGlvbjpzdGlja3k7dG9wOjA7YmFja2dyb3VuZDp2YXIoLS1iZyk7cGFkZGluZzoxMnB4IDA7ei1pbmRleDo1O2Rpc3BsYXk6ZmxleDtqdXN0aWZ5LWNvbnRlbnQ6c3BhY2UtYmV0d2VlbjthbGlnbi1pdGVtczpjZW50ZXI7Z2FwOjhweH0KaDF7Zm9udC1zaXplOjE3cHh9Ci5iYWx7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWxpbmUpO2JvcmRlci1yYWRpdXM6OTk5cHg7cGFkZGluZzo2cHggMTJweDtmb250LXNpemU6MTRweDtmb250LXdlaWdodDo2MDB9Ci5jaGlwc3tkaXNwbGF5OmZsZXg7Z2FwOjhweDtvdmVyZmxvdy14OmF1dG87cGFkZGluZzo0cHggMCAxMHB4O3Njcm9sbGJhci13aWR0aDpub25lfQouY2hpcHtmbGV4Om5vbmU7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWxpbmUpO2NvbG9yOnZhcigtLXRleHQpO3BhZGRpbmc6OHB4IDE0cHg7Ym9yZGVyLXJhZGl1czo5OTlweDtmb250OmluaGVyaXQ7Zm9udC1zaXplOjE0cHh9Ci5jaGlwLm9ue2JhY2tncm91bmQ6dmFyKC0tYWNjZW50KTtib3JkZXItY29sb3I6dmFyKC0tYWNjZW50KTtjb2xvcjojZmZmfQoubm90ZXtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpO2JvcmRlci1sZWZ0OjNweCBzb2xpZCB2YXIoLS1hY2NlbnQpO3BhZGRpbmc6MTBweCAxMnB4O2JvcmRlci1yYWRpdXM6OHB4O2ZvbnQtc2l6ZToxM3B4O2NvbG9yOnZhcigtLW11dGVkKTttYXJnaW4tYm90dG9tOjEwcHh9Ci5jYXJke2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1saW5lKTtib3JkZXItcmFkaXVzOjE2cHg7cGFkZGluZzoxNHB4O21hcmdpbi1ib3R0b206MTJweDtib3gtc2hhZG93OjAgMnB4IDEwcHggIzAwMDAwMDFhO2FuaW1hdGlvbjppbiAuMjVzIGVhc2V9QGtleWZyYW1lcyBpbntmcm9te29wYWNpdHk6MDt0cmFuc2Zvcm06dHJhbnNsYXRlWSg2cHgpfXRve29wYWNpdHk6MTt0cmFuc2Zvcm06bm9uZX19Ci5yb3d7ZGlzcGxheTpmbGV4O2p1c3RpZnktY29udGVudDpzcGFjZS1iZXR3ZWVuO2FsaWduLWl0ZW1zOmNlbnRlcjtnYXA6MTBweH0KLm5hbWV7Zm9udC13ZWlnaHQ6NjAwO2ZvbnQtc2l6ZToxNXB4fQouZGVzY3tjb2xvcjp2YXIoLS1tdXRlZCk7Zm9udC1zaXplOjEzcHg7bWFyZ2luLXRvcDo0cHg7d2hpdGUtc3BhY2U6cHJlLXdyYXB9Ci5wcmljZXtjb2xvcjp2YXIoLS1vayk7Zm9udC13ZWlnaHQ6NzAwfQouc3RvY2t7Y29sb3I6dmFyKC0tbXV0ZWQpO2ZvbnQtc2l6ZToxMnB4fQouYnRue2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50KDEzNWRlZywjM2I4MmY2LCMyNTYzZWIpO2NvbG9yOiNmZmY7Ym9yZGVyOjA7Ym9yZGVyLXJhZGl1czoxMnB4O3BhZGRpbmc6OXB4IDE2cHg7Zm9udDppbmhlcml0O2ZvbnQtd2VpZ2h0OjYwMDtmb250LXNpemU6MTRweH0KLmJ0bjpkaXNhYmxlZHtvcGFjaXR5Oi40fQpuYXZ7cG9zaXRpb246Zml4ZWQ7Ym90dG9tOjA7bGVmdDowO3JpZ2h0OjA7ZGlzcGxheTpmbGV4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyLXRvcDoxcHggc29saWQgdmFyKC0tbGluZSk7cGFkZGluZy1ib3R0b206ZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pfQpuYXYgYnV0dG9ue2ZsZXg6MTtiYWNrZ3JvdW5kOm5vbmU7Ym9yZGVyOjA7Y29sb3I6dmFyKC0tbXV0ZWQpO3BhZGRpbmc6MTJweDtmb250OmluaGVyaXQ7Zm9udC1zaXplOjE0cHh9Cm5hdiBidXR0b24ub257Y29sb3I6dmFyKC0tYWNjZW50KTtmb250LXdlaWdodDo3MDB9Ci5lbXB0eXt0ZXh0LWFsaWduOmNlbnRlcjtjb2xvcjp2YXIoLS1tdXRlZCk7cGFkZGluZzo0MHB4IDB9CmNvZGV7ZGlzcGxheTpibG9jaztiYWNrZ3JvdW5kOnZhcigtLWJnKTtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWxpbmUpO2JvcmRlci1yYWRpdXM6OHB4O3BhZGRpbmc6OHB4O21hcmdpbi10b3A6OHB4O2ZvbnQtc2l6ZToxM3B4O3dvcmQtYnJlYWs6YnJlYWstYWxsO3doaXRlLXNwYWNlOnByZS13cmFwO3VzZXItc2VsZWN0OmFsbH0KI3RvYXN0e3Bvc2l0aW9uOmZpeGVkO2xlZnQ6NTAlO2JvdHRvbTo3NnB4O3RyYW5zZm9ybTp0cmFuc2xhdGVYKC01MCUpO2JhY2tncm91bmQ6IzAwMGM7Y29sb3I6I2ZmZjtwYWRkaW5nOjEwcHggMTZweDtib3JkZXItcmFkaXVzOjEwcHg7Zm9udC1zaXplOjE0cHg7ZGlzcGxheTpub25lO3otaW5kZXg6OTttYXgtd2lkdGg6OTAlfQoubW9kYWx7cG9zaXRpb246Zml4ZWQ7aW5zZXQ6MDtiYWNrZ3JvdW5kOiMwMDA5O2Rpc3BsYXk6bm9uZTthbGlnbi1pdGVtczpmbGV4LWVuZDt6LWluZGV4Ojh9Ci5tb2RhbD5kaXZ7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTt3aWR0aDoxMDAlO2JvcmRlci1yYWRpdXM6MThweCAxOHB4IDAgMDtwYWRkaW5nOjE4cHg7cGFkZGluZy1ib3R0b206Y2FsYygxOHB4ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pKX0KPC9zdHlsZT4KPC9oZWFkPgo8Ym9keT4KPGhlYWRlcj48aDE+8J+bjSB7e1NIT1B9fTwvaDE+PGRpdiBjbGFzcz0iYmFsIiBpZD0iYmFsIj4kMC4wMDwvZGl2PjwvaGVhZGVyPgo8ZGl2IGlkPSJzaG9wIj48ZGl2IGNsYXNzPSJjaGlwcyIgaWQ9ImNoaXBzIj48L2Rpdj48ZGl2IGlkPSJsaXN0Ij48L2Rpdj48L2Rpdj4KPGRpdiBpZD0ib3JkZXJzIiBzdHlsZT0iZGlzcGxheTpub25lIj48L2Rpdj4KPG5hdj48YnV0dG9uIGlkPSJuMSIgY2xhc3M9Im9uIiBvbmNsaWNrPSJ0YWIoMSkiPvCfm5Ig4Z6V4Z6b4Z634Z6P4Z6V4Z6bPC9idXR0b24+PGJ1dHRvbiBpZD0ibjIiIG9uY2xpY2s9InRhYigyKSI+8J+PqiDhnoDhnrbhnprhnpThnonhn5LhnofhnrbhnpHhnrfhnok8L2J1dHRvbj48L25hdj4KPGRpdiBjbGFzcz0ibW9kYWwiIGlkPSJtb2RhbCI+PGRpdiBpZD0ibWJvZHkiPjwvZGl2PjwvZGl2Pgo8ZGl2IGlkPSJ0b2FzdCI+PC9kaXY+CjxzY3JpcHQ+CmNvbnN0IHRnPXdpbmRvdy5UZWxlZ3JhbS5XZWJBcHA7dGcucmVhZHkoKTt0Zy5leHBhbmQoKTsKbGV0IEQ9bnVsbCxjdXI9bnVsbDsKY29uc3QgJD1pZD0+ZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoaWQpOwpjb25zdCB1c2Q9eD0+JyQnK051bWJlcih4KS50b0ZpeGVkKDIpOwpjb25zdCBlc2M9cz0+U3RyaW5nKHM/PycnKS5yZXBsYWNlKC9bJjw+Il0vZyxjPT4oeycmJzonJmFtcDsnLCc8JzonJmx0OycsJz4nOicmZ3Q7JywnIic6JyZxdW90Oyd9W2NdKSk7CmZ1bmN0aW9uIHRvYXN0KHQpe2NvbnN0IGU9JCgndG9hc3QnKTtlLnRleHRDb250ZW50PXQ7ZS5zdHlsZS5kaXNwbGF5PSdibG9jayc7c2V0VGltZW91dCgoKT0+ZS5zdHlsZS5kaXNwbGF5PSdub25lJywyNTAwKX0KYXN5bmMgZnVuY3Rpb24gYXBpKHBhdGgsYm9keSl7CiAgdHJ5ewogICAgY29uc3Qgcj1hd2FpdCBmZXRjaChwYXRoLHttZXRob2Q6Ym9keT8nUE9TVCc6J0dFVCcsaGVhZGVyczp7J1gtSW5pdC1EYXRhJzp0Zy5pbml0RGF0YSwnQ29udGVudC1UeXBlJzonYXBwbGljYXRpb24vanNvbid9LGJvZHk6Ym9keT9KU09OLnN0cmluZ2lmeShib2R5KTp1bmRlZmluZWR9KTsKICAgIHJldHVybiBhd2FpdCByLmpzb24oKTsKICB9Y2F0Y2goZSl7cmV0dXJuIHtlcnJvcjonbmV0J319Cn0KYXN5bmMgZnVuY3Rpb24gbG9hZCgpewogIEQ9YXdhaXQgYXBpKCcvYXBpL2NhdGFsb2cnKTsKICBpZihELmVycm9yKXskKCdsaXN0JykuaW5uZXJIVE1MPSc8ZGl2IGNsYXNzPSJlbXB0eSI+JysoRC5lcnJvcj09PSdhdXRoJz8n4Z6f4Z684Z6Y4Z6U4Z6+4Z6A4Z6P4Z624Z6Y4Z6a4Z6Z4Z+IIFRlbGVncmFtIGJvdCc6J+KdjCDhnpjhnrbhnpPhnpThnonhn5LhnqDhnrbhnpThno7hn5Lhno/hnrbhnokg4Z6f4Z684Z6Y4Z6W4Z+S4Z6Z4Z624Z6Z4Z624Z6Y4Z6Y4Z+S4Z6P4Z6E4Z6R4Z+A4Z6PJykrJzwvZGl2Pic7cmV0dXJufQogICQoJ2JhbCcpLnRleHRDb250ZW50PXVzZChELnVzZXIuYmFsYW5jZSk7CiAgaWYoIWN1cnx8IUQuY2F0ZWdvcmllcy5maW5kKGM9PmMuaWQ9PT1jdXIpKWN1cj1ELmNhdGVnb3JpZXNbMF0/LmlkOwogIHJlbmRlcigpOwp9CmZ1bmN0aW9uIHJlbmRlcigpewogIGlmKCFELm9wZW4peyQoJ2NoaXBzJykuaW5uZXJIVE1MPScnOyQoJ2xpc3QnKS5pbm5lckhUTUw9JzxkaXYgY2xhc3M9ImVtcHR5Ij7wn5SSIOGeoOGetuGehOGelOGet+GekeGelOGejuGfkuGej+GfhOGfh+GeouGetuGen+Gek+GfkuGekzwvZGl2Pic7cmV0dXJufQogICQoJ2NoaXBzJykuaW5uZXJIVE1MPUQuY2F0ZWdvcmllcy5tYXAoYz0+YDxidXR0b24gY2xhc3M9ImNoaXAgJHtjLmlkPT09Y3VyPydvbic6Jyd9IiBvbmNsaWNrPSJwaWNrKCR7Yy5pZH0pIj4ke2VzYyhjLmljb24pfSAke2VzYyhjLm5hbWUpfTwvYnV0dG9uPmApLmpvaW4oJycpOwogIGNvbnN0IGM9RC5jYXRlZ29yaWVzLmZpbmQoeD0+eC5pZD09PWN1cik7CiAgaWYoIWMpeyQoJ2xpc3QnKS5pbm5lckhUTUw9JzxkaXYgY2xhc3M9ImVtcHR5Ij7hnpjhnrfhnpPhnpHhnrbhnpPhn4vhnpjhnrbhnpPhnpXhnpvhnrfhno/hnpXhnps8L2Rpdj4nO3JldHVybn0KICAkKCdsaXN0JykuaW5uZXJIVE1MPShjLm5vdGU/YDxkaXYgY2xhc3M9Im5vdGUiPvCfk4wgJHtlc2MoYy5ub3RlKX08L2Rpdj5gOicnKSsKICAgKGMucHJvZHVjdHMubWFwKHA9PmA8ZGl2IGNsYXNzPSJjYXJkIj48ZGl2IGNsYXNzPSJyb3ciPjxkaXY+PGRpdiBjbGFzcz0ibmFtZSI+JHtlc2MocC5uYW1lKX08L2Rpdj48ZGl2IGNsYXNzPSJzdG9jayI+4Z6f4Z+S4Z6P4Z674Z6AOiAke3Auc3RvY2t9PC9kaXY+PC9kaXY+CiAgIDxkaXYgc3R5bGU9InRleHQtYWxpZ246cmlnaHQiPjxkaXYgY2xhc3M9InByaWNlIj4ke3VzZChwLnByaWNlKX08L2Rpdj48YnV0dG9uIGNsYXNzPSJidG4iICR7cC5zdG9jaz8nJzonZGlzYWJsZWQnfSBvbmNsaWNrPSJhc2soJHtwLmlkfSkiPiR7cC5zdG9jaz8n4Z6R4Z634Z6JJzon4Z6i4Z6f4Z+L4Z6f4Z+S4Z6P4Z674Z6AJ308L2J1dHRvbj48L2Rpdj48L2Rpdj4KICAgJHtwLmRlc2NyP2A8ZGl2IGNsYXNzPSJkZXNjIj4ke2VzYyhwLmRlc2NyKX08L2Rpdj5gOicnfTwvZGl2PmApLmpvaW4oJycpfHwnPGRpdiBjbGFzcz0iZW1wdHkiPuGeguGfkuGemOGetuGek+GeleGem+Get+Gej+GeleGemzwvZGl2PicpOwp9CmZ1bmN0aW9uIHBpY2soaWQpe2N1cj1pZDtyZW5kZXIoKX0KZnVuY3Rpb24gZmluZChwaWQpe2Zvcihjb25zdCBjIG9mIEQuY2F0ZWdvcmllcylmb3IoY29uc3QgcCBvZiBjLnByb2R1Y3RzKWlmKHAuaWQ9PT1waWQpcmV0dXJuIHB9CmZ1bmN0aW9uIGFzayhwaWQpewogIGNvbnN0IHA9ZmluZChwaWQpOwogICQoJ21ib2R5JykuaW5uZXJIVE1MPWA8ZGl2IGNsYXNzPSJuYW1lIiBzdHlsZT0iZm9udC1zaXplOjE3cHgiPiR7ZXNjKHAubmFtZSl9PC9kaXY+PGRpdiBjbGFzcz0iZGVzYyI+JHtlc2MocC5kZXNjcil9PC9kaXY+CiAgIDxkaXYgY2xhc3M9InJvdyIgc3R5bGU9Im1hcmdpbjoxNHB4IDAiPjxzcGFuPuGej+GemOGfkuGem+Gfgzwvc3Bhbj48c3BhbiBjbGFzcz0icHJpY2UiPiR7dXNkKHAucHJpY2UpfTwvc3Bhbj48L2Rpdj4KICAgPGRpdiBjbGFzcz0icm93IiBzdHlsZT0ibWFyZ2luLWJvdHRvbToxNHB4Ij48c3Bhbj7hnp/hnpjhno/hnrvhnpvhn5Lhnpk8L3NwYW4+PHNwYW4+JHt1c2QoRC51c2VyLmJhbGFuY2UpfTwvc3Bhbj48L2Rpdj4KICAgPGRpdiBjbGFzcz0icm93Ij48YnV0dG9uIGNsYXNzPSJidG4iIHN0eWxlPSJiYWNrZ3JvdW5kOnZhcigtLWxpbmUpO2NvbG9yOnZhcigtLXRleHQpO2ZsZXg6MSIgb25jbGljaz0iY2xvc2VNKCkiPuGelOGfhOGfh+GelOGehOGfizwvYnV0dG9uPgogICA8YnV0dG9uIGNsYXNzPSJidG4iIHN0eWxlPSJmbGV4OjIiIGlkPSJvayIgb25jbGljaz0iZG9CdXkoJHtwaWR9KSI+4pyFIOGelOGeieGfkuGeh+GetuGegOGfi+GegOGetuGemuGekeGet+GeiTwvYnV0dG9uPjwvZGl2PmA7CiAgJCgnbW9kYWwnKS5zdHlsZS5kaXNwbGF5PSdmbGV4JzsKfQpmdW5jdGlvbiBjbG9zZU0oKXskKCdtb2RhbCcpLnN0eWxlLmRpc3BsYXk9J25vbmUnfQphc3luYyBmdW5jdGlvbiBkb0J1eShwaWQpewogICQoJ29rJykuZGlzYWJsZWQ9dHJ1ZTsKICBjb25zdCByPWF3YWl0IGFwaSgnL2FwaS9idXknLHtwcm9kdWN0X2lkOnBpZH0pOwogIGlmKHIub2spewogICAgRC51c2VyPXIudXNlcjskKCdiYWwnKS50ZXh0Q29udGVudD11c2Qoci51c2VyLmJhbGFuY2UpOwogICAgJCgnbWJvZHknKS5pbm5lckhUTUw9YDxkaXYgY2xhc3M9Im5hbWUiIHN0eWxlPSJmb250LXNpemU6MTdweCI+4pyFIOGekeGet+GeieGeh+GfhOGeguGeh+GfkOGemSE8L2Rpdj48Y29kZT4ke2VzYyhyLmNvbnRlbnQpfTwvY29kZT4KICAgICA8ZGl2IGNsYXNzPSJyb3ciIHN0eWxlPSJtYXJnaW4tdG9wOjE0cHgiPjxidXR0b24gY2xhc3M9ImJ0biIgc3R5bGU9ImZsZXg6MSIgb25jbGljaz0iY29weSgke2VzYyhKU09OLnN0cmluZ2lmeShyLmNvbnRlbnQpKX0pIj7wn5OLIENvcHk8L2J1dHRvbj4KICAgICA8YnV0dG9uIGNsYXNzPSJidG4iIHN0eWxlPSJmbGV4OjE7YmFja2dyb3VuZDp2YXIoLS1saW5lKTtjb2xvcjp2YXIoLS10ZXh0KSIgb25jbGljaz0iY2xvc2VNKCk7bG9hZCgpIj7hnpThnrfhnpE8L2J1dHRvbj48L2Rpdj5gOwogICAgdGcuSGFwdGljRmVlZGJhY2s/Lm5vdGlmaWNhdGlvbk9jY3VycmVkKCdzdWNjZXNzJyk7CiAgfWVsc2V7CiAgICBjbG9zZU0oKTsKICAgIHRvYXN0KHtub21vbmV5OifinYwg4Z6f4Z6Y4Z6P4Z674Z6b4Z+S4Z6Z4Z6Y4Z634Z6T4Z6C4Z+S4Z6a4Z6U4Z+L4Z6C4Z+S4Z6a4Z624Z6T4Z+LIOKAlCDhnpThnonhn5LhnoXhnrzhnpvhnpHhnrnhnoDhnpThn5LhnprhnrbhnoDhn4vhnoDhn5LhnpPhnrvhnoQgYm90Jyxub3N0b2NrOifinYwg4Z6i4Z6f4Z+L4Z6f4Z+S4Z6P4Z674Z6AJyxjaGVjazon8J+UjiDhnpXhnpvhnrfhno/hnpXhnpvhnpPhn4Hhn4fhno/hn5LhnprhnrzhnpzhnpHhnrfhnonhnoDhn5LhnpPhnrvhnoQgYm90ICjhno/hn5LhnprhnrzhnpzhnoDhnrbhnpogVXNlcm5hbWUpJyxjbG9zZWQ6J/CflJIg4Z6g4Z624Z6E4Z6U4Z634Z6RJ31bci5lcnJvcl18fCfinYwg4Z6Y4Z624Z6T4Z6U4Z6J4Z+S4Z6g4Z62Jyk7CiAgICBsb2FkKCk7CiAgfQp9CmZ1bmN0aW9uIGNvcHkodCl7bmF2aWdhdG9yLmNsaXBib2FyZD8ud3JpdGVUZXh0KHQpLnRoZW4oKCk9PnRvYXN0KCdDb3BpZWQg4pyFJyksKCk9PnRvYXN0KCfhnp/hnrzhnpjhnoXhnrvhnoXhnp/hnprhnp/hn4Hhnprhnofhn5Lhnprhnr7hnp/hnpnhnoAnKSl9CmFzeW5jIGZ1bmN0aW9uIGxvYWRPcmRlcnMoKXsKICBjb25zdCByPWF3YWl0IGFwaSgnL2FwaS9vcmRlcnMnKTsKICBpZihyLmVycm9yPT09J25ldCcpeyQoJ29yZGVycycpLmlubmVySFRNTD0nPGRpdiBjbGFzcz0iZW1wdHkiPuKdjCDhnpjhnrbhnpPhnpThnonhn5LhnqDhnrbhnpThno7hn5Lhno/hnrbhnok8L2Rpdj4nO3JldHVybn0KICAkKCdvcmRlcnMnKS5pbm5lckhUTUw9KHIub3JkZXJzfHxbXSkubWFwKG89PmA8ZGl2IGNsYXNzPSJjYXJkIj48ZGl2IGNsYXNzPSJyb3ciPjxkaXYgY2xhc3M9Im5hbWUiPiMke28uaWR9IMK3ICR7ZXNjKG8ucHJvZHVjdCl9PC9kaXY+PGRpdiBjbGFzcz0icHJpY2UiPiR7dXNkKG8ucHJpY2UpfTwvZGl2PjwvZGl2PgogICA8ZGl2IGNsYXNzPSJzdG9jayI+JHtlc2Moby5jcmVhdGVkKX08L2Rpdj48Y29kZT4ke2VzYyhvLmNvbnRlbnQpfTwvY29kZT48L2Rpdj5gKS5qb2luKCcnKXx8JzxkaXYgY2xhc3M9ImVtcHR5Ij7hnpjhnrfhnpPhnpHhnrbhnpPhn4vhnpjhnrbhnpPhnoDhnrbhnprhnpThnonhn5LhnofhnrbhnpHhnrfhnok8L2Rpdj4nOwp9CmZ1bmN0aW9uIHRhYihuKXsKICAkKCdzaG9wJykuc3R5bGUuZGlzcGxheT1uPT09MT8nJzonbm9uZSc7JCgnb3JkZXJzJykuc3R5bGUuZGlzcGxheT1uPT09Mj8nJzonbm9uZSc7CiAgJCgnbjEnKS5jbGFzc05hbWU9bj09PTE/J29uJzonJzskKCduMicpLmNsYXNzTmFtZT1uPT09Mj8nb24nOicnOwogIGlmKG49PT0yKWxvYWRPcmRlcnMoKTtlbHNlIGxvYWQoKTsKfQokKCdtb2RhbCcpLmFkZEV2ZW50TGlzdGVuZXIoJ2NsaWNrJyxlPT57aWYoZS50YXJnZXQuaWQ9PT0nbW9kYWwnKWNsb3NlTSgpfSk7CmxvYWQoKTsKPC9zY3JpcHQ+CjwvYm9keT4KPC9odG1sPgo=").decode("utf-8")
 
 # Main menu buttons
 B_ACC, B_PROD, B_SUP = "🧑‍🚀 គណនី", "🛒 ផលិតផល", "✈️ Support"
 B_DEP, B_ORD, B_HELP = "💲 បញ្ចូលទឹកប្រាក់", "🏪 ការបញ្ជាទិញ", "📖 របៀបប្រើប្រាស់"
-B_APP, B_ADM = "🛍 SHOP APP", "⚙️ Admin Panel"
+B_ADM = "⚙️ Admin Panel"
 B_LANG = "🌐 ភាសា / Language"
 
 
@@ -327,11 +312,10 @@ async def show(cq, text, markup=None, photo=None):
 
 
 def main_kb(uid):
-    app = KeyboardButton(text=B_APP, web_app=WebAppInfo(url=WEBAPP)) if WEBAPP else KeyboardButton(text=B_APP)
     rows = [[KeyboardButton(text=B_ACC), KeyboardButton(text=B_PROD)],
             [KeyboardButton(text=B_SUP)],
             [KeyboardButton(text=B_DEP), KeyboardButton(text=B_ORD)],
-            [KeyboardButton(text=B_HELP), app],
+            [KeyboardButton(text=B_HELP)],
             [KeyboardButton(text=B_LANG)]]
     if uid in ADMINS:
         rows.append([KeyboardButton(text=B_ADM)])
@@ -837,6 +821,11 @@ def pe_judge(res, injected):
     global PE_OK, _PE_PROBE_AT
     if not injected or not hasattr(res, "entities"):
         return
+    # Bot API permits custom emoji only in private, group, and supergroup messages. A
+    # channel notification must not make the bot think its owner lacks Premium.
+    chat_type = getattr(getattr(res, "chat", None), "type", None)
+    if chat_type not in {"private", "group", "supergroup"}:
+        return
     ents = list(getattr(res, "entities", None) or []) + list(getattr(res, "caption_entities", None) or [])
     ok = any(getattr(e, "type", None) == "custom_emoji" for e in ents)
     if not ok and PE_OK is not False:
@@ -864,7 +853,15 @@ class PremiumEmoji(BaseRequestMiddleware):
         injected = 0
         try:
             pe_refresh()
-            if PE_ON and PE_RE:
+            chat_id = getattr(method, "chat_id", None)
+            try:
+                channel_ids = {str(c["id"]) for c in get_channels()}
+            except Exception:
+                channel_ids = set()
+            # Channel posts cannot use custom emoji. Keep their original emoji and
+            # avoid spending a failing API request on a transformation Telegram drops.
+            channel_target = chat_id is not None and str(chat_id) in channel_ids
+            if PE_ON and PE_RE and not channel_target:
                 now = time.monotonic()
                 probe = PE_OK is False and now >= _PE_PROBE_AT      # text-only re-check: harmless if ignored
                 if probe:
@@ -917,115 +914,9 @@ async def pe_probe(bot):
 
 
 # ==============================================================================
-# 6. MINI APP WEB SERVER
+# 6. SETTINGS, CHANNELS & NOTIFICATIONS
 # ==============================================================================
-def auth(request):
-    try:
-        pairs = dict(parse_qsl(request.headers.get("X-Init-Data", ""), keep_blank_values=True))
-        got = pairs.pop("hash")
-        check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
-        secret = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
-        want = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(want, got) or time.time() - int(pairs["auth_date"]) > 86400:
-            return None
-        return json.loads(pairs["user"])
-    except Exception:
-        return None
-
-
-def me(u):
-    name = (u.get("first_name", "") + " " + u.get("last_name", "")).strip()
-    run("INSERT OR IGNORE INTO users(id,name) VALUES(?,?)", (u["id"], name))
-    if u.get("username"):
-        run("UPDATE users SET username=? WHERE id=?", (u["username"], u["id"]))
-    x = db("SELECT * FROM users WHERE id=?", (u["id"],), one=True)
-    return {"id": x["id"], "name": x["name"], "balance": x["balance"]}
-
-
-@web.middleware
-async def errors(request, handler):
-    try:
-        return await handler(request)
-    except web.HTTPException:
-        raise
-    except Exception:
-        logging.exception("web error on %s", request.path)
-        return web.json_response({"error": "server"}, status=500)
-
-
-async def w_index(request):
-    raw_html = INDEX.read_text(encoding="utf-8") if INDEX.exists() else _EMBEDDED_INDEX_HTML
-    page = raw_html.replace("{{SHOP}}", html.escape(SHOP))
-    return web.Response(text=page, content_type="text/html", headers={"Cache-Control": "no-cache"})
-
-
-async def w_health(request):
-    return web.json_response({"ok": True})
-
-
-async def w_catalog(request):
-    u = auth(request)
-    if not u:
-        return web.json_response({"error": "auth"}, status=401)
-    cats = []
-    for c in db("SELECT * FROM categories ORDER BY pos,id"):
-        ps = [{"id": p["id"], "name": p["name"], "price": p["price"], "descr": p["descr"],
-               "stock": 999 if p["manual"] else stock_n(p["id"])}
-              for p in db("SELECT * FROM products WHERE cat_id=? AND active=1 ORDER BY id", (c["id"],))]
-        cats.append({"id": c["id"], "name": c["name"], "icon": c["icon"], "note": c["note"], "products": ps})
-    return web.json_response({"user": me(u), "open": get("shop_open", "1") == "1", "categories": cats})
-
-
-async def w_buy(request):
-    u = auth(request)
-    if not u:
-        return web.json_response({"error": "auth"}, status=401)
-    if get("shop_open", "1") != "1":
-        return web.json_response({"error": "closed"})
-    try:
-        pid = int((await request.json())["product_id"])
-    except Exception:
-        return web.json_response({"error": "bad"}, status=400)
-    me(u)
-    pr = db("SELECT check_mode FROM products WHERE id=?", (pid,), one=True)
-    if pr and pr["check_mode"]:
-        return web.json_response({"error": "check"})
-    st, content, oid = buy(u["id"], pid)
-    if st != "ok":
-        return web.json_response({"error": st})
-    bg(notify_order(oid, pid))
-    return web.json_response({"ok": True, "content": content, "user": me(u)})
-
-
-async def w_orders(request):
-    u = auth(request)
-    if not u:
-        return web.json_response({"error": "auth"}, status=401)
-    rows = db("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 30", (u["id"],))
-    return web.json_response({"orders": [{"id": o["id"], "product": o["product"], "price": o["price"],
-                                          "content": o["content"], "created": o["created"]} for o in rows]})
-
-
-async def start_web():
-    app = web.Application(middlewares=[errors])
-    app.add_routes([web.get("/", w_index), web.get("/health", w_health), web.get("/api/catalog", w_catalog),
-                    web.post("/api/buy", w_buy), web.get("/api/orders", w_orders)])
-    runner = web.AppRunner(app)
-    await runner.setup()
-    try:
-        await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    except OSError as e:
-        logging.warning("Mini App server NOT started (port %s busy?): %s", PORT, e)
-        await runner.cleanup()
-        return None
-    logging.info("Mini App server on port %s", PORT)
-    return runner
-
-
-# ==============================================================================
-# 6b. SETTINGS, CHANNELS & NOTIFICATIONS
-# ==============================================================================
-BOT = None  # the running Bot (set in main) - lets the Mini App and background tasks send notifications
+BOT = None  # the running Bot (set in main) - lets background tasks send notifications
 _BG: set = set()
 
 
@@ -1331,12 +1222,6 @@ async def orders(m: Message, state: FSMContext):
 async def help_(m: Message, state: FSMContext):
     await reset(m, state)
     await m.answer(ctext(m.from_user.id, "help_text", card("📖 របៀបប្រើប្រាស់", "1️⃣ 💲 បញ្ចូលទឹកប្រាក់", "2️⃣ 🛒 ជ្រើសរើសផលិតផល", "3️⃣ ចុចទិញ → ទទួលភ្លាមៗ ⚡")))
-
-
-@user_router.message(T(B_APP))
-async def app(m: Message, state: FSMContext):
-    await reset(m, state)
-    await m.answer("SHOP APP មិនទាន់កំណត់ (ដាក់ WEBAPP_URL ក្នុង .env)")
 
 
 @user_router.message(T(B_SUP))
@@ -2321,7 +2206,6 @@ async def main():
     ADMINS.update(db_admins())
     pe_load()
     pe_startup_log()
-    runner = await start_web()
     bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
     bot.session.middleware(PremiumEmoji())
     BOT = bot
@@ -2329,8 +2213,6 @@ async def main():
         me_info = await bot.get_me()
         logging.info("Bot started: @%s", me_info.username)
     except Exception as e:
-        if runner:
-            await runner.cleanup()
         await bot.session.close()
         raise SystemExit(f"❌ BOT_TOKEN invalid or no internet: {e}")
     try:
@@ -2342,11 +2224,10 @@ async def main():
                                    BotCommand(command="cancel", description="❌ Cancel")], language_code="en")
     except Exception as e:
         logging.warning("commands not set: %s", e)
-    if WEBAPP:
-        try:
-            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text=f"🛍 {SHOP}", web_app=WebAppInfo(url=WEBAPP)))
-        except Exception as e:
-            logging.warning("menu button not set: %s", e)
+    try:  # remove the old "🛍 SHOP" menu button next to the message box
+        await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+    except Exception as e:
+        logging.warning("menu button not reset: %s", e)
     bg(pe_probe(bot))
     dp = Dispatcher()
     dp.errors.register(on_error)
@@ -2355,8 +2236,6 @@ async def main():
         await bot.delete_webhook(drop_pending_updates=True)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
-        if runner:
-            await runner.cleanup()
         await bot.session.close()
 
 
