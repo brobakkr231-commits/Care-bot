@@ -1644,20 +1644,37 @@ ASK = {"qr": "💳 Send the payment QR photo (or - to remove)",
                      "ផ្នែកក្រោយ | ជាអត្ថន័យ English។ ផ្ញើ <code>-</code> ដើម្បីលុប command ទាំងអស់។")}
 
 
+def admin_kb():
+    op = get("shop_open", "1") == "1"
+    premium = "✨ Premium Emoji: ON" if PE_ON else "✨ Premium Emoji: OFF"
+    rows = [
+        [KeyboardButton(text="📂 Categories"), KeyboardButton(text="🧾 Orders")],
+        [KeyboardButton(text="💲 Deposits"), KeyboardButton(text="👥 Users")],
+        [KeyboardButton(text="📢 Broadcast"), KeyboardButton(text="📊 Stats")],
+        [KeyboardButton(text="💬 Chat Customer"), KeyboardButton(text="🤖 Bot Profile")],
+        [KeyboardButton(text="🔓 Shop: OPEN" if op else "🔒 Shop: CLOSED"),
+         KeyboardButton(text="⚙️ Settings")],
+        [KeyboardButton(text=premium)],
+        [KeyboardButton(text=B_ADM), KeyboardButton(text="🏠 Customer Menu")],
+    ]
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True,
+                               input_field_placeholder="Admin Panel...")
+
+
+ADMIN_KEYBOARD_ACTIONS = {
+    "📂 Categories", "🧾 Orders", "💲 Deposits", "👥 Users", "📢 Broadcast", "📊 Stats",
+    "💬 Chat Customer", "🤖 Bot Profile", "🔓 Shop: OPEN", "🔒 Shop: CLOSED",
+    "⚙️ Settings", "✨ Premium Emoji: ON", "✨ Premium Emoji: OFF", "🏠 Customer Menu",
+}
+
+
 def panel():
     op = get("shop_open", "1") == "1"
     nu = db("SELECT COUNT(*) c FROM users")[0]["c"]
     nd = db("SELECT COUNT(*) c FROM deposits WHERE status='pending'")[0]["c"]
     txt = card("⚙️ Admin Panel", f"👥 Users: <b>{nu}</b>", f"⏳ Pending deposits: <b>{nd}</b>",
                "🔓 ហាង: <b>បើក</b>" if op else "🔒 ហាង: <b>បិទ</b>", f"✨ Premium Emoji: <b>{pe_status()}</b>")
-    return txt, kb([
-        [("📂 Categories", "a:cats"), ("🧾 Orders", "a:ords")],
-        [("💲 Deposits", "a:deps"), ("👥 Users", "a:usrs")],
-        [("📢 Broadcast", "a:bc"), ("📊 Stats", "a:stats")],
-        [("💬 Chat Customer", "a:clive")],
-        [("🔓 Shop: OPEN" if op else "🔒 Shop: CLOSED", "a:toggle"), ("⚙️ Settings", "a:cfg")],
-        [("🤖 Bot Profile", "a:bprof")],
-        [("✨ Premium Emoji: ON", "a:pe", "success") if PE_ON else ("✨ Premium Emoji: OFF", "a:pe")]])
+    return txt, admin_kb()
 
 
 async def bot_profile_view(bot):
@@ -1877,6 +1894,59 @@ async def adm_open(m: Message, state: FSMContext):
     await reset(m, state)
     t, k = panel()
     await m.answer(t, reply_markup=k)
+
+
+@admin_router.message(F.func(lambda m: m.text in ADMIN_KEYBOARD_ACTIONS), IS_ADMIN)
+async def admin_menu_action(m: Message, state: FSMContext):
+    action = m.text
+    await reset(m, state)
+    if action == "📂 Categories":
+        rows = [[(f"{c['icon']} {c['name']}", f"a:cat:{c['id']}")]
+                for c in db("SELECT * FROM categories ORDER BY pos,id")]
+        await m.answer(card("📂 Categories", "ជ្រើសរើស ឬបង្កើតថ្មី"),
+                       reply_markup=kb(rows + [[("➕ New category", "a:catnew")],
+                                               [("⬅️ Admin Panel", "a:panel")]]))
+    elif action == "🧾 Orders":
+        t, k = view_orders()
+        await m.answer(t, reply_markup=k)
+    elif action == "💲 Deposits":
+        t, k = view_deps()
+        await m.answer(t, reply_markup=k)
+    elif action == "👥 Users":
+        t, k = view_users()
+        await m.answer(t, reply_markup=k)
+    elif action == "📢 Broadcast":
+        await state.set_state(Adm.wait)
+        await state.update_data(act="bc")
+        await m.answer(ASK["bc"] + "\n\n/cancel", reply_markup=admin_kb())
+    elif action == "📊 Stats":
+        u = db("SELECT COUNT(*) c FROM users")[0]["c"]
+        o = db("SELECT COUNT(*) c, COALESCE(SUM(price),0) s FROM orders")[0]
+        d = db("SELECT COUNT(*) c FROM deposits WHERE status='pending'")[0]["c"]
+        await m.answer(card("📊 Stats", f"👥 Users: <b>{u}</b>", f"🛍 Orders: <b>{o['c']}</b>",
+                            f"💵 Revenue: <b>{usd(o['s'])}</b>", f"⏳ Pending deposits: <b>{d}</b>"),
+                       reply_markup=kb([[("⬅️ Admin Panel", "a:panel")]]))
+    elif action == "💬 Chat Customer":
+        await state.set_state(Adm.wait)
+        await state.update_data(act="clive")
+        await m.answer(ASK["clive"] + "\n\n/cancel", reply_markup=admin_kb())
+    elif action == "🤖 Bot Profile":
+        t, k = await bot_profile_view(m.bot)
+        await m.answer(t, reply_markup=k)
+    elif action == "⚙️ Settings":
+        t, k = view_cfg()
+        await m.answer(t, reply_markup=k)
+    elif action in ("🔓 Shop: OPEN", "🔒 Shop: CLOSED"):
+        put("shop_open", "0" if get("shop_open", "1") == "1" else "1")
+        t, k = panel()
+        await m.answer(t, reply_markup=k)
+    elif action in ("✨ Premium Emoji: ON", "✨ Premium Emoji: OFF"):
+        pe_set_on(not PE_ON)
+        t, k = panel()
+        await m.answer(t, reply_markup=k)
+    elif action == "🏠 Customer Menu":
+        await m.answer(ctext(m.from_user.id, "welcome", default_welcome()),
+                       reply_markup=main_kb(m.from_user.id))
 
 
 @admin_router.callback_query(F.data.startswith("a:"), IS_ADMIN)
