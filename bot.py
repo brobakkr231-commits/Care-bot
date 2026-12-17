@@ -181,6 +181,7 @@ def command_sets():
         try:
             saved = json.loads(raw)
             if isinstance(saved, list):
+                saved = [row for row in saved if str(row.get("command", "")).lower() != "cancel"]
                 return (
                     [BotCommand(command=row["command"], description=row["km"]) for row in saved],
                     [BotCommand(command=row["command"], description=row["en"]) for row in saved],
@@ -189,11 +190,9 @@ def command_sets():
             logging.exception("saved bot commands are invalid; using defaults")
     return (
         [BotCommand(command="start", description="🏠 ម៉ឺនុយមេ"),
-         BotCommand(command="language", description="🌐 ភាសា / Language"),
-         BotCommand(command="cancel", description="❌ បោះបង់")],
+         BotCommand(command="language", description="🌐 ភាសា / Language")],
         [BotCommand(command="start", description="🏠 Main menu"),
-         BotCommand(command="language", description="🌐 Language"),
-         BotCommand(command="cancel", description="❌ Cancel")],
+         BotCommand(command="language", description="🌐 Language")],
     )
 
 
@@ -247,10 +246,31 @@ def buy(uid, pid, target=None, target_id=None):
 
 
 def add_balance(uid, amount):
-    """Add (or subtract) balance. Returns False if the user does not exist."""
+    """Add balance. Returns False if the user does not exist."""
     with closing(_conn()) as c, c:
         cur = c.execute("UPDATE users SET balance=ROUND(balance+?,2) WHERE id=?", (amount, uid))
         return cur.rowcount > 0
+
+
+def deduct_balance(uid, amount):
+    """Atomically deduct only when the user has enough balance. Never creates a negative balance."""
+    with closing(_conn()) as c:
+        c.isolation_level = None
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            user = c.execute("SELECT balance FROM users WHERE id=?", (uid,)).fetchone()
+            if not user:
+                c.execute("ROLLBACK")
+                return "missing"
+            if round(float(user["balance"] or 0), 2) < round(amount, 2):
+                c.execute("ROLLBACK")
+                return "insufficient"
+            c.execute("UPDATE users SET balance=ROUND(balance-?,2) WHERE id=?", (amount, uid))
+            c.execute("COMMIT")
+            return "ok"
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
 
 
 def deposit_set(did, status):
@@ -1618,7 +1638,7 @@ async def dp_cb(cq: CallbackQuery):
 # ==============================================================================
 admin_router = Router()
 
-FORMAT_HINT = {"pnew": "Robux 100 | 1$ | ការពិពណ៌នា", "pprice": "2.5", "bal": "123456789 5.5",
+FORMAT_HINT = {"pnew": "Robux 100 | 1$ | ការពិពណ៌នា", "pprice": "2.5", "bal": "123456789 5.5", "baldec": "123456789 5.5",
                "admadd": "123456789", "contact": "@your_admin"}
 ASK = {"qr": "💳 Send the payment QR photo (or - to remove)",
        "contact": "☎️ Send the admin username customers should contact, e.g. <code>@kaize_admin</code> (or - to remove)",
@@ -1633,7 +1653,10 @@ ASK = {"qr": "💳 Send the payment QR photo (or - to remove)",
        "pban": "🖼 ផ្ញើរូបភាពផលិតផល (ឬ - ដើម្បីលុប)",
        "pnew": "➕ ផ្ញើ៖ <code>ឈ្មោះ | តម្លៃ | ការពិពណ៌នា</code>", "pprice": "💵 ផ្ញើតម្លៃថ្មី",
        "pstock": "📥 ផ្ញើ stock — មួយបន្ទាត់ = មួយ item (account/code) ឬផ្ញើតែ <code>Unlimited</code> ដើម្បីបើក stock គ្មានកំណត់ (admin ដឹកជូនដោយដៃ)",
-       "bal": "💰 ផ្ញើ៖ <code>user_id ចំនួន</code> ឧ. <code>123456 5.5</code> (អាចដាក់ដក)",
+       "bal": "➕ ផ្ញើ៖ <code>user_id ចំនួន</code> ឧ. <code>123456 5.5</code>",
+       "baldec": "➖ ផ្ញើ៖ <code>user_id ចំនួន</code> ឧ. <code>123456 5.5</code>",
+       "badd": "➕ ផ្ញើចំនួនលុយដែលចង់បញ្ចូល (ឧ. <code>5.5</code>)",
+       "bdec": "➖ ផ្ញើចំនួនលុយដែលចង់ដក (ឧ. <code>5.5</code>)",
        "bc": "📢 ផ្ញើសារដែលចង់ broadcast", "set": "📝 ផ្ញើអត្ថបទថ្មី",
        "bname": "🤖 ផ្ញើឈ្មោះថ្មីសម្រាប់ bot (មិនលើស 64 តួអក្សរ)។ ផ្ញើ - ដើម្បីលុបឈ្មោះកំណត់ផ្ទាល់ខ្លួន។",
        "babout": "ℹ️ ផ្ញើ About ថ្មី (មិនលើស 120 តួអក្សរ)។ ផ្ញើ - ដើម្បីលុប។",
@@ -1765,23 +1788,32 @@ def view_dlang():
                 [("⬅️ Settings", "a:cfg")]]))
 
 
-def view_orders():
+def view_orders(page=0):
+    total = db("SELECT COUNT(*) c FROM orders")[0]["c"]
+    page_size = 7
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(int(page or 0), pages - 1))
     rows = db("SELECT o.*, u.username, u.name FROM orders o LEFT JOIN users u ON u.id=o.user_id "
-              "ORDER BY o.id DESC LIMIT 12")
-    lines = [f"{ST_ICON[o_status(o)]} <b>#{o['id']}</b> · <code>{order_ref(o['id'])}</code> "
-             f"{esc(o['product'])} · {usd(o['price'])}\n"
-             f"      👤 {who_parts(o['user_id'], o['name'], o['username'])} · 🕒 {esc((o['created'] or '')[:16])}"
-             + (f"\n      🎮 {esc(o['target'])} · ID <code>{esc(o['target_id'])}</code>" if o["target"] else "")
-             for o in rows] or ["(no orders yet)"]
-    lines.append("")
-    lines.append("⏳ waiting for delivery · 📦 delivered · ✅ received · ⚠️ problem")
-    btns = [[(f"⚙️ Status #{o['id']}", f"a:ost:{o['id']}"),
-             (f"💬 #{o['id']}", f"sr:{o['user_id']}:{o['id']}")] for o in rows]
-    return card("🧾 Orders", *lines), kb(btns + [[("🔎 Search Order ID", "a:ofind")],
-                                                   [("⬅️ Panel", "a:panel")]])
+              "ORDER BY o.id DESC LIMIT ? OFFSET ?", (page_size, page * page_size))
+    lines = [f"Orders: <b>{total}</b> · Page <b>{page + 1}/{pages}</b>",
+             "ចុចលើ order ដើម្បីមើលព័ត៌មាន និងកែ status។",
+             "⏳ waiting · 📦 delivered · ✅ received · ⚠️ problem"]
+    btns = [[(f"{ST_ICON[o_status(o)]} #{o['id']} · {order_ref(o['id'])} · "
+              f"{str(o['product'])[:18]} · {usd(o['price'])}",
+              f"a:oview:{o['id']}:{page}")] for o in rows]
+    nav = []
+    if page > 0:
+        nav.append(("⬅️ Newer", f"a:opg:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(("Older ➡️", f"a:opg:{page + 1}"))
+    if nav:
+        btns.append(nav)
+    btns += [[("🔎 Search Order ID", "a:ofind")],
+             [("⬅️ Panel", "a:panel")]]
+    return card("🧾 Orders", *lines), kb(btns)
 
 
-def view_order(q):
+def view_order(q, page=0):
     raw = (q or "").strip().upper().replace(" ", "")
     match = re.fullmatch(r"(?:#|CS-?)?0*(\d+)", raw)
     if not match:
@@ -1797,8 +1829,8 @@ def view_order(q):
              f"🕒 {esc((o['created'] or '')[:16])}"]
     if o["target"]:
         lines.append(f"🎮 {esc(o['target'])} · Roblox ID <code>{esc(o['target_id'])}</code>")
-    rows = [[("⚙️ Status", f"a:ost:{oid}"), ("💬 Chat", f"sr:{o['user_id']}:{oid}")],
-            [("⬅️ Orders", "a:ords")]]
+    rows = [[("⚙️ Status", f"a:ost:{oid}:{page}"), ("💬 Chat", f"sr:{o['user_id']}:{oid}")],
+            [("⬅️ Orders", f"a:opg:{page}")]]
     return card(f"🧾 Order #{oid}", *lines), kb(rows)
 
 
@@ -1813,16 +1845,46 @@ def view_deps():
     return card("💲 Deposits", *lines), kb(btns + [[("⬅️ Panel", "a:panel")]])
 
 
-def view_users():
+def view_users(page=0):
     n, bal = (lambda r: (r["c"], r["s"]))(db("SELECT COUNT(*) c, COALESCE(SUM(balance),0) s FROM users")[0])
-    rows = db("SELECT * FROM users ORDER BY COALESCE(joined,'') DESC, id DESC LIMIT 10")
-    lines = [f"👥 Users: <b>{n}</b> · 💰 Total balance: <b>{usd(bal)}</b>", "", "<b>Newest</b>"]
-    lines += [f"• {who_parts(u['id'], u['name'], u['username'])} · {usd(u['balance'])}" for u in rows]
-    return card("👥 Users", *lines), kb([[("🔎 Find user", "a:ufind"), ("💰 Add balance", "a:bal")],
-                                         [("⬅️ Panel", "a:panel")]])
+    page_size = 8
+    pages = max(1, (n + page_size - 1) // page_size)
+    page = max(0, min(int(page or 0), pages - 1))
+    users = db("SELECT * FROM users ORDER BY COALESCE(joined,'') DESC, id DESC LIMIT ? OFFSET ?",
+               (page_size, page * page_size))
+    lines = [f"Users: <b>{n}</b> · Total balance: <b>{usd(bal)}</b>",
+             f"Page <b>{page + 1}/{pages}</b> · ចុច user ដើម្បីមើលព័ត៌មាន និងកែ balance។"]
+    btns = []
+    for u in users:
+        name = re.sub(r"\s+", " ", str(u["name"] or "User")).strip()[:18]
+        username = ("@" + str(u["username"])[:14]) if u["username"] else str(u["id"])
+        btns.append([(f"{name} · {username} · {usd(u['balance'])}", f"a:uv:{u['id']}:{page}")])
+    nav = []
+    if page > 0:
+        nav.append(("⬅️ Newer", f"a:upg:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(("Older ➡️", f"a:upg:{page + 1}"))
+    if nav:
+        btns.append(nav)
+    btns += [[("🔎 Find user", "a:ufind")],
+             [("➕ Add balance", "a:bal"), ("➖ Deduct balance", "a:baldec")],
+             [("⬅️ Panel", "a:panel")]]
+    return card("👥 Users", *lines), kb(btns)
 
 
-def view_user(q):
+def view_user_record(u, page=0):
+    n = db("SELECT COUNT(*) c, COALESCE(SUM(price),0) s FROM orders WHERE user_id=?", (u["id"],))[0]
+    uid = int(u["id"])
+    return (card("👤 User", f"{who_parts(uid, u['name'], u['username'])}",
+                 f"💰 Balance: <b>{usd(u['balance'])}</b>",
+                 f"🛍 Orders: <b>{n['c']}</b> · {usd(n['s'])}",
+                 f"🌐 Language: {LANGS.get(u['lang'] or '', '—')}",
+                 f"🕒 Joined: {esc((u['joined'] or '—')[:16])}"),
+            kb([[("➕ Add balance", f"a:badd:{uid}"), ("➖ Deduct balance", f"a:bdec:{uid}")],
+                [("⬅️ Users", f"a:upg:{page}")]]))
+
+
+def view_user(q, page=0):
     q = q.strip()
     if q.lstrip("@").isdigit():
         u = db("SELECT * FROM users WHERE id=?", (int(q.lstrip("@")),), one=True)
@@ -1830,10 +1892,7 @@ def view_user(q):
         u = db("SELECT * FROM users WHERE LOWER(username)=LOWER(?)", (q.lstrip("@"),), one=True)
     if not u:
         return None
-    n = db("SELECT COUNT(*) c, COALESCE(SUM(price),0) s FROM orders WHERE user_id=?", (u["id"],))[0]
-    return card("👤 User", f"{who_parts(u['id'], u['name'], u['username'])}", f"💰 Balance: <b>{usd(u['balance'])}</b>",
-                f"🛍 Orders: <b>{n['c']}</b> · {usd(n['s'])}", f"🌐 Language: {LANGS.get(u['lang'] or '', '—')}",
-                f"🕒 Joined: {esc((u['joined'] or '—')[:16])}")
+    return view_user_record(u, page)
 
 
 def cat_menu(cid):
@@ -2027,17 +2086,26 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
         await show(cq, t, k)
     elif act == "ords":
         await show(cq, *view_orders())
+    elif act == "opg":
+        await show(cq, *view_orders(i or 0))
+    elif act == "oview":
+        page = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
+        found = view_order(str(i or ""), page)
+        if not found:
+            return await ack(cq, "Order not found", show_alert=True)
+        await show(cq, *found)
     elif act == "ost":
         o = db("SELECT * FROM orders WHERE id=?", (i,), one=True)
         if not o:
             return await ack(cq, "Order not found", show_alert=True)
+        page = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
         cur = o_status(o)
         choices = [
-            [("⏳ Pending" + (" ✓" if cur == "pending" else ""), f"a:oset:{i}:pending"),
-             ("📦 Delivered" + (" ✓" if cur == "delivered" else ""), f"a:oset:{i}:delivered")],
-            [("✅ Received" + (" ✓" if cur == "received" else ""), f"a:oset:{i}:received"),
-             ("⚠️ Problem" + (" ✓" if cur == "problem" else ""), f"a:oset:{i}:problem")],
-            [("⬅️ Orders", "a:ords")]]
+            [("⏳ Pending" + (" ✓" if cur == "pending" else ""), f"a:oset:{i}:pending:{page}"),
+             ("📦 Delivered" + (" ✓" if cur == "delivered" else ""), f"a:oset:{i}:delivered:{page}")],
+            [("✅ Received" + (" ✓" if cur == "received" else ""), f"a:oset:{i}:received:{page}"),
+             ("⚠️ Problem" + (" ✓" if cur == "problem" else ""), f"a:oset:{i}:problem:{page}")],
+            [("⬅️ Order", f"a:oview:{i}:{page}")]]
         await show(cq, card(f"🧾 Order #{i}", f"📦 {esc(o['product'])}",
                             f"Current status: {ST_LABEL[cur]}"), kb(choices))
     elif act == "oset":
@@ -2057,7 +2125,8 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
                     reply_markup=kb([[("💬 Chat Admin", "live")]]))
             except Exception:
                 pass
-        await show(cq, *view_orders())
+        page = int(p[4]) if len(p) > 4 and p[4].isdigit() else 0
+        await show(cq, *view_order(str(i), page))
     elif act == "deps":
         await show(cq, *view_deps())
     elif act in ("dok", "dno"):
@@ -2075,6 +2144,21 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
         await cq.bot.send_photo(cq.from_user.id, get("qr_photo"), caption="💳 Payment QR")
     elif act == "usrs":
         await show(cq, *view_users())
+    elif act == "upg":
+        await show(cq, *view_users(i or 0))
+    elif act == "uv":
+        page = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
+        u = db("SELECT * FROM users WHERE id=?", (i,), one=True)
+        if not u:
+            return await ack(cq, "User not found", show_alert=True)
+        await show(cq, *view_user_record(u, page))
+    elif act in ("badd", "bdec"):
+        u = db("SELECT id FROM users WHERE id=?", (i,), one=True)
+        if not u:
+            return await ack(cq, "User not found", show_alert=True)
+        await state.set_state(Adm.wait)
+        await state.update_data(act=act, id=i)
+        await show(cq, ASK[act] + "\n\n/cancel", None)
     elif act == "chs":
         await show(cq, *view_channels())
     elif act == "chdel":
@@ -2163,13 +2247,13 @@ async def adm_input(m: Message, state: FSMContext):
                 InputProfilePhotoStatic(photo=BufferedInputFile(data.getvalue(), filename="bot-profile.jpg")))
             msg, back = "✅ បានកែរូប Profile របស់ bot", "a:bprof"
         elif act == "bcommands":
-            records = parse_profile_commands(t)
+            records = [row for row in parse_profile_commands(t) if row["command"] != "cancel"]
             km_commands = [BotCommand(command=row["command"], description=row["km"]) for row in records]
             en_commands = [BotCommand(command=row["command"], description=row["en"]) for row in records]
             await m.bot.set_my_commands(km_commands)
             await m.bot.set_my_commands(en_commands, language_code="en")
             put("bot_commands", json.dumps(records, ensure_ascii=False))
-            msg, back = "✅ បានកែ Commands (រក្សាទុកសម្រាប់ពេល restart ផងដែរ)", "a:bprof"
+            msg, back = "✅ បានកែ Commands (រក្សាទុកសម្រាប់ពេល restart ផងដែរ; /cancel មិនបង្ហាញក្នុង Menu)", "a:bprof"
         elif act == "catnew":
             if not t:
                 raise ValueError("name")
@@ -2216,19 +2300,36 @@ async def adm_input(m: Message, state: FSMContext):
         elif act == "pban":
             fid = m.photo[-1].file_id if m.photo else None
             run("UPDATE products SET banner=? WHERE id=?", (fid, i)); back = f"a:prod:{i}"
-        elif act == "bal":
-            uid, amt = t.split()
-            uid, amt = int(uid), round(float(amt.replace("$", "")), 2)
-            if not math.isfinite(amt):
+        elif act in ("bal", "baldec", "badd", "bdec"):
+            if act in ("badd", "bdec"):
+                uid = int(i)
+                amt = parse_price(t)
+            else:
+                uid_text, amt_text = t.split()
+                uid = int(uid_text)
+                amt = parse_price(amt_text)
+            if t.strip().startswith("-") or not math.isfinite(amt) or amt <= 0:
                 raise ValueError("amount")
-            if not add_balance(uid, amt):
-                return await m.answer("❌ រកមិនឃើញ user ID នេះ (user ត្រូវតែធ្លាប់ /start bot)")
-            bg(notify("balance", card("💰 Balance adjusted", f"👤 {who_id(uid)}", f"💵 {usd(amt)}",
+            if act in ("baldec", "bdec"):
+                result = deduct_balance(uid, amt)
+                if result == "missing":
+                    return await m.answer("❌ រកមិនឃើញ user ID នេះ (user ត្រូវតែធ្លាប់ /start bot)")
+                if result == "insufficient":
+                    return await m.answer("❌ សមតុល្យ user មិនគ្រប់សម្រាប់ដកចំនួននេះទេ។")
+                change = f"-{usd(amt)}"
+            else:
+                if not add_balance(uid, amt):
+                    return await m.answer("❌ រកមិនឃើញ user ID នេះ (user ត្រូវតែធ្លាប់ /start bot)")
+                change = f"+{usd(amt)}"
+            current = db("SELECT balance FROM users WHERE id=?", (uid,), one=True)
+            bg(notify("balance", card("💰 Balance adjusted", f"👤 {who_id(uid)}",
+                                      f"💵 {change} · balance now {usd(current['balance'])}",
                                       f"By: {who(m.from_user)}"), admins=False))
             try:
-                await m.bot.send_message(uid, f"💰 សមតុល្យរបស់អ្នកត្រូវបានកែប្រែ {usd(amt)}")
+                await m.bot.send_message(uid, f"💰 សមតុល្យរបស់អ្នកត្រូវបានកែប្រែ {change}\nសមតុល្យថ្មី: {usd(current['balance'])}")
             except Exception:
                 pass
+            back = f"a:uv:{uid}" if act in ("badd", "bdec") else "a:usrs"
         elif act == "qr":
             fid = m.photo[-1].file_id if m.photo else None
             if not fid and t != "-":
@@ -2263,7 +2364,9 @@ async def adm_input(m: Message, state: FSMContext):
             found = view_user(t)
             if not found:
                 return await m.answer("❌ User not found (they must have started the bot). /cancel")
-            msg, back = found, "a:usrs"
+            msg, markup = found
+            await state.clear()
+            return await m.answer(msg, reply_markup=markup)
         elif act == "ofind":
             found = view_order(t)
             if not found:
