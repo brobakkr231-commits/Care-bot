@@ -120,7 +120,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY, product_id INTEGER, content TEXT, sold INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user_id INTEGER, product TEXT, price REAL, content TEXT,
             created TEXT DEFAULT CURRENT_TIMESTAMP);
-        CREATE TABLE IF NOT EXISTS deposits(id INTEGER PRIMARY KEY, user_id INTEGER, amount REAL, status TEXT DEFAULT 'pending');
+        CREATE TABLE IF NOT EXISTS deposits(id INTEGER PRIMARY KEY, user_id INTEGER, amount REAL, status TEXT DEFAULT 'pending', created TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
         """)
         for sql in ("ALTER TABLE categories ADD COLUMN pic_mode TEXT DEFAULT 'same'",
@@ -130,6 +130,7 @@ def init_db():
                     "ALTER TABLE users ADD COLUMN lang TEXT",
                     "ALTER TABLE users ADD COLUMN joined TEXT",
                     "ALTER TABLE deposits ADD COLUMN photo TEXT",
+                    "ALTER TABLE deposits ADD COLUMN created TEXT",
                     "ALTER TABLE products ADD COLUMN check_mode INTEGER DEFAULT 0",
                     "ALTER TABLE products ADD COLUMN manual INTEGER DEFAULT 0",
                     "ALTER TABLE orders ADD COLUMN status TEXT",
@@ -1594,7 +1595,8 @@ async def dep_photo(m: Message, state: FSMContext):
         return await m.answer("សូមចុច 💲 បញ្ចូលទឹកប្រាក់ ម្តងទៀត", reply_markup=main_kb(m.from_user.id))
     await state.clear()
     fid = m.photo[-1].file_id
-    did = run("INSERT INTO deposits(user_id,amount,photo) VALUES(?,?,?)", (m.from_user.id, a, fid))
+    did = run("INSERT INTO deposits(user_id,amount,photo,created) VALUES(?,?,?,datetime('now'))",
+               (m.from_user.id, a, fid))
     u = m.from_user
     cap = f'💲 Deposit #{did}\n👤 {who(u)}\n💵 {usd(a)}'
     for adm in ADMINS:
@@ -1647,6 +1649,7 @@ ASK = {"qr": "💳 Send the payment QR photo (or - to remove)",
        "admadd": "👮 Send the new admin's Telegram ID (they must have started the bot)",
        "ufind": "🔎 Send a user ID or @username",
        "ofind": "🔎 Send Order ID (e.g. <code>3</code>, <code>#3</code>, or <code>CS-000003</code>)",
+       "dfind": "🔎 ផ្ញើ Deposit ID (ឧ. <code>25</code> ឬ <code>#25</code>)",
        "clive": "💬 ផ្ញើ Telegram ID ឬ @username របស់អតិថិជន (គាត់ត្រូវធ្លាប់ចុច /start ជាមួយ bot នេះ)",
        "catnew": "➕ ផ្ញើឈ្មោះប្រភេទថ្មី", "ren": "✏️ ផ្ញើឈ្មោះថ្មី", "ico": "😀 ផ្ញើ emoji icon",
        "ban": "🖼 ផ្ញើរូប banner (ឬ - ដើម្បីលុប)", "note": "📌 ផ្ញើ Note under ID (ឬ - ដើម្បីលុប)",
@@ -1834,15 +1837,69 @@ def view_order(q, page=0):
     return card(f"🧾 Order #{oid}", *lines), kb(rows)
 
 
-def view_deps():
-    rows = db("SELECT d.*, u.username, u.name FROM deposits d LEFT JOIN users u ON u.id=d.user_id "
-              "ORDER BY d.id DESC LIMIT 10")
+def view_deps(page=0, status="all"):
+    status = status if status in ("all", "pending") else "all"
+    pending = db("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM deposits WHERE status='pending'")[0]
+    where = " WHERE d.status='pending'" if status == "pending" else ""
+    total = db("SELECT COUNT(*) c FROM deposits d" + where)[0]["c"]
+    page_size = 7
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(int(page or 0), pages - 1))
+    rows = db("SELECT d.*, u.username, u.name FROM deposits d LEFT JOIN users u ON u.id=d.user_id"
+              + where + " ORDER BY d.id DESC LIMIT ? OFFSET ?", (page_size, page * page_size))
     mark = {"pending": "⏳", "ok": "✅", "no": "❌"}
-    lines = [f"{mark.get(d['status'], '•')} <b>#{d['id']}</b> {usd(d['amount'])} · "
-             f"{who_parts(d['user_id'], d['name'], d['username'])}" for d in rows] or ["(no deposits yet)"]
-    btns = [[(f"✅ #{d['id']}", f"a:dok:{d['id']}", "success"), (f"❌ #{d['id']}", f"a:dno:{d['id']}", "danger"),
-             (f"🖼 #{d['id']}", f"a:dpic:{d['id']}")] for d in rows if d["status"] == "pending"]
-    return card("💲 Deposits", *lines), kb(btns + [[("⬅️ Panel", "a:panel")]])
+    lines = [f"Pending: <b>{pending['c']}</b> · <b>{usd(pending['s'])}</b>",
+             f"Showing <b>{'pending only' if status == 'pending' else 'all deposits'}</b> · Page <b>{page + 1}/{pages}</b>",
+             "ចុចលើ deposit ដើម្បីមើលព័ត៌មាន និងបង្កាន់ដៃ។"]
+    btns = []
+    for d in rows:
+        name = re.sub(r"\s+", " ", str(d["name"] or "User")).strip()[:16]
+        username = ("@" + str(d["username"])[:12]) if d["username"] else str(d["user_id"])
+        btns.append([(f"{mark.get(d['status'], '•')} #{d['id']} · {usd(d['amount'])} · {name} {username}",
+                      f"a:dview:{d['id']}:{page}:{status}")])
+    if not rows:
+        lines.append("មិនមាន deposit ក្នុងបញ្ជីនេះទេ។")
+    nav = []
+    if page > 0:
+        nav.append(("⬅️ Newer", f"a:dpg:{page - 1}:{status}"))
+    if page + 1 < pages:
+        nav.append(("Older ➡️", f"a:dpg:{page + 1}:{status}"))
+    if nav:
+        btns.append(nav)
+    btns += [[(("✅ " if status == "all" else "") + "All", "a:dfilter:all"),
+              (("✅ " if status == "pending" else "") + "Pending only", "a:dfilter:pending")],
+             [("🔎 Find Deposit ID", "a:dfind")],
+             [("⬅️ Panel", "a:panel")]]
+    return card("💲 Deposits", *lines), kb(btns)
+
+
+def view_deposit(did, page=0, status="all"):
+    d = db("SELECT d.*, u.username, u.name FROM deposits d LEFT JOIN users u ON u.id=d.user_id "
+           "WHERE d.id=?", (int(did),), one=True)
+    if not d:
+        return None
+    state = {"pending": "⏳ Pending", "ok": "✅ Approved", "no": "❌ Rejected"}
+    lines = [f"🆔 Deposit ID: <code>#{d['id']}</code>",
+             f"💵 Amount: <b>{usd(d['amount'])}</b>",
+             f"👤 {who_parts(d['user_id'], d['name'], d['username'])}",
+             f"Status: <b>{state.get(d['status'], esc(d['status']))}</b>",
+             f"🕒 Requested: {esc((d['created'] or '—')[:16])}",
+             f"🧾 Receipt: {'✅ available' if d['photo'] else '— not attached'}"]
+    rows = []
+    if d["status"] == "pending":
+        rows.append([("✅ Approve", f"a:dok:{d['id']}:{page}:{status}", "success"),
+                     ("❌ Reject", f"a:dno:{d['id']}:{page}:{status}", "danger")])
+    if d["photo"]:
+        rows.append([("🖼 View receipt", f"a:dpic:{d['id']}:{page}:{status}")])
+    rows.append([("⬅️ Deposits", f"a:dpg:{page}:{status}")])
+    return card(f"💲 Deposit #{d['id']}", *lines), kb(rows)
+
+
+def find_deposit(q):
+    raw = (q or "").strip().lstrip("#")
+    if not raw.isdigit():
+        return None
+    return view_deposit(int(raw), 0, "all")
 
 
 def view_users(page=0):
@@ -2129,15 +2186,36 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
         await show(cq, *view_order(str(i), page))
     elif act == "deps":
         await show(cq, *view_deps())
+    elif act == "dpg":
+        status = p[3] if len(p) > 3 else "all"
+        await show(cq, *view_deps(i or 0, status))
+    elif act == "dfilter":
+        await show(cq, *view_deps(0, arg or "all"))
+    elif act == "dview":
+        page = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
+        status = p[4] if len(p) > 4 else "all"
+        found = view_deposit(i, page, status)
+        if not found:
+            return await ack(cq, "Deposit not found", show_alert=True)
+        await show(cq, *found)
     elif act in ("dok", "dno"):
         d = await resolve_deposit(cq.bot, i, act == "dok")
-        await ack(cq, ("✅ APPROVED" if act == "dok" else "❌ REJECTED") if d else "ដំណើរការរួចហើយ", show_alert=not d)
-        await show(cq, *view_deps())
+        if not d:
+            return await ack(cq, "ដំណើរការរួចហើយ", show_alert=True)
+        await ack(cq, "✅ APPROVED" if act == "dok" else "❌ REJECTED")
+        page = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
+        status = p[4] if len(p) > 4 else "all"
+        await show(cq, *view_deps(page, status))
     elif act == "dpic":
-        r = db("SELECT photo FROM deposits WHERE id=?", (i,), one=True)
+        r = db("SELECT * FROM deposits WHERE id=?", (i,), one=True)
         if not (r and r["photo"]):
             return await ack(cq, "No receipt saved", show_alert=True)
-        await cq.bot.send_photo(cq.from_user.id, r["photo"], caption=f"🖼 Deposit #{i}")
+        page = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
+        status = p[4] if len(p) > 4 else "all"
+        await cq.bot.send_photo(cq.from_user.id, r["photo"],
+                                caption=card(f"💲 Deposit #{i}", f"💵 {usd(r['amount'])}",
+                                             f"Status: {esc(r['status'])}"),
+                                reply_markup=kb([[("⬅️ Deposit", f"a:dview:{i}:{page}:{status}")]]))
     elif act == "qrview":
         if not get("qr_photo"):
             return await ack(cq, "No QR set", show_alert=True)
@@ -2371,6 +2449,13 @@ async def adm_input(m: Message, state: FSMContext):
             found = view_order(t)
             if not found:
                 return await m.answer("❌ Order មិនឃើញទេ។ ផ្ញើ 3, #3 ឬ CS-000003 ដើម្បីស្វែងរកម្ដងទៀត។ /cancel")
+            msg, markup = found
+            await state.clear()
+            return await m.answer(msg, reply_markup=markup)
+        elif act == "dfind":
+            found = find_deposit(t)
+            if not found:
+                return await m.answer("❌ Deposit មិនឃើញទេ។ សូមផ្ញើលេខ Deposit ID ឧ. 25 ឬ #25 ម្ដងទៀត។ /cancel")
             msg, markup = found
             await state.clear()
             return await m.answer(msg, reply_markup=markup)
