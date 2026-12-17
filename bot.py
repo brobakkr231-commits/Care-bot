@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 
 import aiohttp
@@ -21,10 +22,12 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputProfilePhotoStatic,
     KeyboardButton,
     MenuButtonDefault,
     Message,
@@ -146,6 +149,51 @@ def get(k, d=""):
 
 def put(k, v):
     run("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+
+
+def parse_profile_commands(text):
+    if text.strip() == "-":
+        return []
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines or len(lines) > 100:
+        raise ValueError("commands")
+    result, seen = [], set()
+    for line in lines:
+        if " - " not in line:
+            raise ValueError("command format")
+        raw_command, descriptions = line.split(" - ", 1)
+        command = raw_command.strip().lstrip("/").lower()
+        if not re.fullmatch(r"[a-z0-9_]{1,32}", command) or command in seen:
+            raise ValueError("command name")
+        km, sep, en = descriptions.partition("|")
+        km, en = km.strip(), en.strip() if sep else km.strip()
+        if not km or not en or len(km) > 256 or len(en) > 256:
+            raise ValueError("command description")
+        seen.add(command)
+        result.append({"command": command, "km": km, "en": en})
+    return result
+
+
+def command_sets():
+    raw = get("bot_commands")
+    if raw:
+        try:
+            saved = json.loads(raw)
+            if isinstance(saved, list):
+                return (
+                    [BotCommand(command=row["command"], description=row["km"]) for row in saved],
+                    [BotCommand(command=row["command"], description=row["en"]) for row in saved],
+                )
+        except Exception:
+            logging.exception("saved bot commands are invalid; using defaults")
+    return (
+        [BotCommand(command="start", description="🏠 ម៉ឺនុយមេ"),
+         BotCommand(command="language", description="🌐 ភាសា / Language"),
+         BotCommand(command="cancel", description="❌ បោះបង់")],
+        [BotCommand(command="start", description="🏠 Main menu"),
+         BotCommand(command="language", description="🌐 Language"),
+         BotCommand(command="cancel", description="❌ Cancel")],
+    )
 
 
 def touch(u):
@@ -1557,7 +1605,14 @@ ASK = {"qr": "💳 Send the payment QR photo (or - to remove)",
        "pnew": "➕ ផ្ញើ៖ <code>ឈ្មោះ | តម្លៃ | ការពិពណ៌នា</code>", "pprice": "💵 ផ្ញើតម្លៃថ្មី",
        "pstock": "📥 ផ្ញើ stock — មួយបន្ទាត់ = មួយ item (account/code) ឬផ្ញើតែ <code>Unlimited</code> ដើម្បីបើក stock គ្មានកំណត់ (admin ដឹកជូនដោយដៃ)",
        "bal": "💰 ផ្ញើ៖ <code>user_id ចំនួន</code> ឧ. <code>123456 5.5</code> (អាចដាក់ដក)",
-       "bc": "📢 ផ្ញើសារដែលចង់ broadcast", "set": "📝 ផ្ញើអត្ថបទថ្មី"}
+       "bc": "📢 ផ្ញើសារដែលចង់ broadcast", "set": "📝 ផ្ញើអត្ថបទថ្មី",
+       "bname": "🤖 ផ្ញើឈ្មោះថ្មីសម្រាប់ bot (មិនលើស 64 តួអក្សរ)។ ផ្ញើ - ដើម្បីលុបឈ្មោះកំណត់ផ្ទាល់ខ្លួន។",
+       "babout": "ℹ️ ផ្ញើ About ថ្មី (មិនលើស 120 តួអក្សរ)។ ផ្ញើ - ដើម្បីលុប។",
+       "bdesc": "📝 ផ្ញើ Description ថ្មី (មិនលើស 512 តួអក្សរ)។ ផ្ញើ - ដើម្បីលុប។",
+       "bphoto": "🖼 ផ្ញើរូប Profile ថ្មីរបស់ bot ជា Photo (JPG)។",
+       "bcommands": ("⌨️ ផ្ញើ command មួយក្នុងមួយបន្ទាត់ តាមទម្រង់៖\n"
+                     "<code>/start - ចាប់ផ្ដើម | Start</code>\n"
+                     "ផ្នែកក្រោយ | ជាអត្ថន័យ English។ ផ្ញើ <code>-</code> ដើម្បីលុប command ទាំងអស់។")}
 
 
 def panel():
@@ -1571,7 +1626,30 @@ def panel():
         [("💲 Deposits", "a:deps"), ("👥 Users", "a:usrs")],
         [("📢 Broadcast", "a:bc"), ("📊 Stats", "a:stats")],
         [("🔓 Shop: OPEN" if op else "🔒 Shop: CLOSED", "a:toggle"), ("⚙️ Settings", "a:cfg")],
+        [("🤖 Bot Profile", "a:bprof")],
         [("✨ Premium Emoji: ON", "a:pe", "success") if PE_ON else ("✨ Premium Emoji: OFF", "a:pe")]])
+
+
+async def bot_profile_view(bot):
+    name = await bot.get_my_name()
+    about = await bot.get_my_short_description()
+    description = await bot.get_my_description()
+    commands = await bot.get_my_commands()
+    command_lines = [f"/{esc(c.command)} — {esc(c.description[:80])}" for c in commands[:6]]
+    if len(commands) > 6:
+        command_lines.append(f"… and {len(commands) - 6} more")
+    if not command_lines:
+        command_lines = ["— none set"]
+    txt = card("🤖 Bot Profile",
+               f"Name: <b>{esc(name.name or '—')}</b>",
+               f"About: <b>{esc(about.short_description or '—')}</b>",
+               f"Description: <b>{esc(description.description or '—')}</b>",
+               "Commands:", *command_lines)
+    rows = [[("✏️ Name", "a:bname"), ("ℹ️ About", "a:babout")],
+            [("📝 Description", "a:bdesc"), ("🖼 Bot Photo", "a:bphoto")],
+            [("⌨️ Commands", "a:bcommands")],
+            [("⬅️ Admin Panel", "a:panel")]]
+    return txt, kb(rows)
 
 
 def view_cfg():
@@ -1817,6 +1895,9 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
                        [("⬅️ Settings", "a:cfg")]]))
     elif act == "cfg":
         await show(cq, *view_cfg())
+    elif act == "bprof":
+        t, k = await bot_profile_view(cq.bot)
+        await show(cq, t, k)
     elif act == "ords":
         await show(cq, *view_orders())
     elif act == "ost":
@@ -1924,7 +2005,44 @@ async def adm_input(m: Message, state: FSMContext):
     t = (m.text or m.caption or "").strip()
     back, msg = "a:panel", "✅ រួចរាល់"
     try:
-        if act == "catnew":
+        if act == "bname":
+            value = "" if t == "-" else t
+            if len(value) > 64:
+                raise ValueError("name length")
+            await m.bot.set_my_name(name=value)
+            msg, back = "✅ បានកែឈ្មោះ bot", "a:bprof"
+        elif act == "babout":
+            value = "" if t == "-" else t
+            if len(value) > 120:
+                raise ValueError("about length")
+            await m.bot.set_my_short_description(short_description=value)
+            msg, back = "✅ បានកែ About", "a:bprof"
+        elif act == "bdesc":
+            value = "" if t == "-" else t
+            if len(value) > 512:
+                raise ValueError("description length")
+            await m.bot.set_my_description(description=value)
+            msg, back = "✅ បានកែ Description", "a:bprof"
+        elif act == "bphoto":
+            if not m.photo:
+                raise ValueError("photo required")
+            remote = await m.bot.get_file(m.photo[-1].file_id)
+            if not remote.file_path:
+                raise ValueError("photo file unavailable")
+            data = BytesIO()
+            await m.bot.download_file(remote.file_path, destination=data)
+            await m.bot.set_my_profile_photo(
+                InputProfilePhotoStatic(photo=BufferedInputFile(data.getvalue(), filename="bot-profile.jpg")))
+            msg, back = "✅ បានកែរូប Profile របស់ bot", "a:bprof"
+        elif act == "bcommands":
+            records = parse_profile_commands(t)
+            km_commands = [BotCommand(command=row["command"], description=row["km"]) for row in records]
+            en_commands = [BotCommand(command=row["command"], description=row["en"]) for row in records]
+            await m.bot.set_my_commands(km_commands)
+            await m.bot.set_my_commands(en_commands, language_code="en")
+            put("bot_commands", json.dumps(records, ensure_ascii=False))
+            msg, back = "✅ បានកែ Commands (រក្សាទុកសម្រាប់ពេល restart ផងដែរ)", "a:bprof"
+        elif act == "catnew":
             if not t:
                 raise ValueError("name")
             cid = run("INSERT INTO categories(name,pos) VALUES(?,(SELECT COALESCE(MAX(pos),0)+1 FROM categories))", (t,))
@@ -2032,10 +2150,13 @@ async def adm_input(m: Message, state: FSMContext):
                     pass
                 await asyncio.sleep(0.05)
             msg = f"📢 ផ្ញើបាន {ok} នាក់"
+    except TelegramBadRequest as e:
+        logging.exception("Telegram rejected admin input (act=%s)", act)
+        return await m.answer(f"❌ Telegram មិនអនុញ្ញាតការកែនេះទេ: <code>{esc(str(e)[:250])}</code>\nសាកម្ដងទៀត ឬ /cancel")
     except Exception:
         logging.exception("admin input failed (act=%s)", act)
         hint = FORMAT_HINT.get(act)
-        return await m.answer("❌ ទម្រង់មិនត្រឹមត្រូវ សូមព្យាយាមម្តងទៀត (/cancel)"
+        return await m.answer("❌ ទម្រង់មិនត្រឹមត្រូវ សូមពិនិត្យដែនកំណត់/ទម្រង់ ហើយសាកម្ដងទៀត (/cancel)"
                               + (f"\n\nឧទាហរណ៍: <code>{hint}</code>" if hint else ""))
     await state.clear()
     await m.answer(msg, reply_markup=kb([[("⬅️ ត្រឡប់", back)]]))
@@ -2246,12 +2367,9 @@ async def main():
         await bot.session.close()
         raise SystemExit(f"❌ BOT_TOKEN invalid or no internet: {e}")
     try:
-        await bot.set_my_commands([BotCommand(command="start", description="🏠 ម៉ឺនុយមេ"),
-                                   BotCommand(command="language", description="🌐 ភាសា / Language"),
-                                   BotCommand(command="cancel", description="❌ បោះបង់")])
-        await bot.set_my_commands([BotCommand(command="start", description="🏠 Main menu"),
-                                   BotCommand(command="language", description="🌐 Language"),
-                                   BotCommand(command="cancel", description="❌ Cancel")], language_code="en")
+        km_commands, en_commands = command_sets()
+        await bot.set_my_commands(km_commands)
+        await bot.set_my_commands(en_commands, language_code="en")
     except Exception as e:
         logging.warning("commands not set: %s", e)
     try:  # remove the old "🛍 SHOP" menu button next to the message box
