@@ -78,6 +78,7 @@ class Dep(StatesGroup):
 
 
 class Buy(StatesGroup):
+    quantity = State()  # waiting for the number of products
     user = State()  # waiting for the Roblox username
 
 
@@ -119,7 +120,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, cat_id INTEGER, name TEXT, price REAL, descr TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY, product_id INTEGER, content TEXT, sold INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user_id INTEGER, product TEXT, price REAL, content TEXT,
-            created TEXT DEFAULT CURRENT_TIMESTAMP);
+            qty INTEGER DEFAULT 1, created TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS deposits(id INTEGER PRIMARY KEY, user_id INTEGER, amount REAL, status TEXT DEFAULT 'pending', created TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
         CREATE TABLE IF NOT EXISTS broadcasts(
@@ -145,7 +146,8 @@ def init_db():
                     "ALTER TABLE orders ADD COLUMN target TEXT",
                     "ALTER TABLE orders ADD COLUMN target_id TEXT",
                     "ALTER TABLE orders ADD COLUMN pid INTEGER",
-                    "ALTER TABLE orders ADD COLUMN upd TEXT"):
+                    "ALTER TABLE orders ADD COLUMN upd TEXT",
+                    "ALTER TABLE orders ADD COLUMN qty INTEGER DEFAULT 1"):
             try:
                 c.execute(sql)
             except sqlite3.OperationalError:
@@ -222,37 +224,50 @@ def stock_n(pid):
     return db("SELECT COUNT(*) c FROM stock WHERE product_id=? AND sold=0", (pid,))[0]["c"]
 
 
-def buy(uid, pid, target=None, target_id=None):
-    """Atomic purchase -> ('ok', content, order_id) | ('nostock'|'nomoney', None, None).
+def buy(uid, pid, quantity=1, target=None, target_id=None):
+    """Atomic purchase -> ('ok', content, order_id) | ('nostock'|'nomoney'|'badquantity', None, None).
     Manual products have no stock: the order waits (status 'pending') until an admin delivers it."""
+    try:
+        quantity = int(quantity)
+    except (TypeError, ValueError):
+        return "badquantity", None, None
+    if quantity < 1 or quantity > 999:
+        return "badquantity", None, None
     with closing(_conn()) as c:
         c.isolation_level = None
         c.execute("BEGIN IMMEDIATE")
         try:
             p = c.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
             u = c.execute("SELECT balance FROM users WHERE id=?", (uid,)).fetchone()
-            manual = bool(p and p["manual"])
-            s = None if manual else c.execute("SELECT * FROM stock WHERE product_id=? AND sold=0 LIMIT 1", (pid,)).fetchone()
-            if not p or not p["active"] or (not manual and not s):
+            if not p or not p["active"]:
                 c.execute("ROLLBACK")
                 return "nostock", None, None
-            if not u or round(u["balance"], 2) < round(p["price"], 2):
+            manual = bool(p["manual"])
+            stocks = [] if manual else c.execute(
+                "SELECT * FROM stock WHERE product_id=? AND sold=0 ORDER BY id LIMIT ?",
+                (pid, quantity)).fetchall()
+            if not manual and len(stocks) < quantity:
+                c.execute("ROLLBACK")
+                return "nostock", None, None
+            total = round(float(p["price"]) * quantity, 2)
+            if not u or round(u["balance"], 2) < total:
                 c.execute("ROLLBACK")
                 return "nomoney", None, None
-            if s:
-                c.execute("UPDATE stock SET sold=1 WHERE id=?", (s["id"],))
-            c.execute("UPDATE users SET balance=ROUND(balance-?,2) WHERE id=?", (p["price"], uid))
-            content = s["content"] if s else ""
-            oid = c.execute("INSERT INTO orders(user_id,product,price,content,status,target,target_id,pid,upd) "
-                            "VALUES(?,?,?,?,?,?,?,?,datetime('now'))",
-                            (uid, p["name"], p["price"], content, "pending" if manual else "delivered",
+            if stocks:
+                ids = [row["id"] for row in stocks]
+                placeholders = ",".join("?" for _ in ids)
+                c.execute(f"UPDATE stock SET sold=1 WHERE id IN ({placeholders})", ids)
+            c.execute("UPDATE users SET balance=ROUND(balance-?,2) WHERE id=?", (total, uid))
+            content = "\n\n".join(row["content"] for row in stocks)
+            oid = c.execute("INSERT INTO orders(user_id,product,price,content,qty,status,target,target_id,pid,upd) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))",
+                            (uid, p["name"], total, content, quantity, "pending" if manual else "delivered",
                              target, target_id, pid)).lastrowid
             c.execute("COMMIT")
             return "ok", content, oid
         except Exception:
             c.execute("ROLLBACK")
             raise
-
 
 def add_balance(uid, amount):
     """Add balance. Returns False if the user does not exist."""
@@ -1147,13 +1162,15 @@ async def notify_order(oid, pid):
         o = db("SELECT * FROM orders WHERE id=?", (oid,), one=True)
         if not o:
             return
+        qty = int(o["qty"] or 1)
         tgt = f"\n🎮 Roblox: <b>{esc(o['target'])}</b> · ID <code>{esc(o['target_id'])}</code>" if o["target"] else ""
         manual = o_status(o) == "pending"
         mk = kb([([("✅ Delivered", f"od:{oid}", "success")] if manual else [])
                  + [("⚙️ Status", f"a:ost:{oid}"), ("💬 Chat", f"sr:{o['user_id']}")]])
         await notify("order", card(f"🛒 New order #{oid}" + (" · ⏳ to deliver" if manual else ""),
-                                   f"🆔 Order ID: <code>{order_ref(oid)}</code>", f"📦 {esc(o['product'])}",
-                                   f"💵 {usd(o['price'])}", f"👤 {who_id(o['user_id'])}") + tgt, markup=mk)
+                                   f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+                                   f"📦 {esc(o['product'])} × <b>{qty}</b>",
+                                   f"💵 Total: {usd(o['price'])}", f"👤 {who_id(o['user_id'])}") + tgt, markup=mk)
         if pid and not manual and stock_n(pid) == 0:
             await notify("stock", card("⚠️ Out of stock", f"📦 {esc(o['product'])}"))
     except Exception:
@@ -1167,9 +1184,11 @@ def order_ref(oid):
 
 def order_line(o):
     """Customer-facing summary of an order (without the delivered content)."""
+    qty = int(o["qty"] or 1)
     t = (f"📦 <b>#{o['id']} · {esc(o['product'])}</b>"
          f"\n🆔 Order ID: <code>{order_ref(o['id'])}</code>"
-         f"\n💵 {usd(o['price'])} · {ST_LABEL[o_status(o)]}")
+         f"\n🔢 Quantity: <b>{qty}</b>"
+         f"\n💵 Total: {usd(o['price'])} · {ST_LABEL[o_status(o)]}")
     if o["target"]:
         t += f"\n🎮 {esc(o['target'])}"
     return t
@@ -1185,14 +1204,21 @@ async def deliver_order(bot, oid):
     o = db("SELECT * FROM orders WHERE id=?", (oid,), one=True)
     try:
         await bot.send_message(o["user_id"],
-                               card(f"🧾 Order #{oid}", f"🆔 Order ID: <code>{order_ref(oid)}</code>",
-                                    f"📦 {esc(o['product'])}", ST_LABEL["delivered"]),
+                               card(f"🧾 Order #{oid}",
+                                    f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+                                    f"📦 {esc(o['product'])}",
+                                    f"🔢 Quantity: <b>{int(o['qty'] or 1)}</b>",
+                                    f"🧾 Total: <b>{usd(o['price'])}</b>",
+                                    ST_LABEL["delivered"]),
                                reply_markup=kb([[("💬 Chat Admin", "live")]]))
     except Exception as e:
         logging.warning("cannot tell customer %s about order %s: %s", o["user_id"], oid, e)
-    bg(notify("delivered", card(f"📦 Order #{oid} delivered", f"🆔 Order ID: <code>{order_ref(oid)}</code>",
-                                f"📦 {esc(o['product'])}", f"👤 {who_id(o['user_id'])}"), admins=False))
+    bg(notify("delivered", card(f"📦 Order #{oid} delivered",
+                                      f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+                                      f"📦 {esc(o['product'])} × {int(o['qty'] or 1)}",
+                                      f"👤 {who_id(o['user_id'])}"), admins=False))
     return o
+
 
 async def roblox_lookup(name):
     """Roblox username -> {'id','name','display','avatar'} | None when no such user. Raises on network problems."""
@@ -1429,21 +1455,89 @@ async def buy_ask(cq: CallbackQuery, state: FSMContext):
     p = db("SELECT * FROM products WHERE id=?", (int(cq.data[4:]),), one=True)
     if not p:
         return await ack(cq, "រកមិនឃើញ")
-    if p["check_mode"]:            # like the website: ask for the Roblox username and check it first
+    if not p["active"] or (not p["manual"] and stock_n(p["id"]) < 1):
+        return await ack(cq, "❌ អស់ស្តុក", show_alert=True)
+    await state.set_state(Buy.quantity)
+    await state.update_data(pid=p["id"])
+    stock_note = "ស្តុកមិនកំណត់" if p["manual"] else f"មានស្តុក {stock_n(p['id'])}"
+    await show(cq, card("🛒 ចំនួនផលិតផល",
+                        f"📦 {esc(p['name'])}",
+                        f"💵 តម្លៃមួយ: <b>{usd(p['price'])}</b>",
+                        f"📊 {stock_note}",
+                        "",
+                        "សូមផ្ញើចំនួនដែលចង់ទិញ (1–999)"),
+               kb([[("❌ បោះបង់", f"p:{p['id']}", "danger")]]))
+
+
+@shop_router.message(Buy.quantity)
+async def buy_quantity(m: Message, state: FSMContext):
+    data = await state.get_data()
+    pid = data.get("pid")
+    p = db("SELECT * FROM products WHERE id=?", (pid,), one=True) if pid else None
+    if not p or not p["active"]:
+        await state.clear()
+        return await m.answer("រកមិនឃើញផលិតផល ឬផលិតផលនេះត្រូវបានបិទ")
+    try:
+        quantity = int((m.text or "").strip())
+    except (TypeError, ValueError):
+        return await m.answer("សូមផ្ញើចំនួនជាលេខ ពី 1 ដល់ 999")
+    if quantity < 1 or quantity > 999:
+        return await m.answer("ចំនួនអាចជ្រើសពី 1 ដល់ 999")
+    if not p["manual"]:
+        available = stock_n(pid)
+        if quantity > available:
+            return await m.answer(f"ស្តុកមានតែ {available} ប៉ុណ្ណោះ — សូមបញ្ចូលចំនួនតិចជាងនេះ")
+    u = db("SELECT balance FROM users WHERE id=?", (m.from_user.id,), one=True)
+    balance = float(u["balance"]) if u else 0
+    total = round(float(p["price"]) * quantity, 2)
+    if balance < total:
+        return await m.answer(f"❌ សមតុល្យមិនគ្រប់ទេ។ តម្លៃសរុប {usd(total)} · សមតុល្យ {usd(balance)}")
+    await state.update_data(pid=pid, qty=quantity)
+    if p["check_mode"]:
         await state.set_state(Buy.user)
-        await state.update_data(pid=p["id"])
-        return await show(cq, card("🎮 Roblox Username", f"📦 {esc(p['name'])} · {usd(p['price'])}", "",
-                                   "សូមបញ្ចូល Roblox Username របស់អ្នក", "ឧ. <code>username123</code>"),
-                          kb([[("❌ បោះបង់", f"p:{p['id']}", "danger")]]))
-    u = db("SELECT balance FROM users WHERE id=?", (cq.from_user.id,), one=True)
-    await show(cq, card("🧾 បញ្ជាក់ការទិញ", f"📦 {esc(p['name'])}", f"💵 តម្លៃ: <b>{usd(p['price'])}</b>",
-                        f"💰 សមតុល្យ: {usd(u['balance'] if u else 0)}"),
-               kb([[("✅ បញ្ជាក់", f"buyok:{p['id']}", "success"), ("❌ បោះបង់", f"p:{p['id']}", "danger")]]))
+        return await m.answer(card("🎮 Roblox Username",
+                                   f"📦 {esc(p['name'])} × <b>{quantity}</b>",
+                                   f"💵 តម្លៃមួយ: {usd(p['price'])}",
+                                   f"🧾 តម្លៃសរុប: <b>{usd(total)}</b>",
+                                   "",
+                                   "សូមបញ្ចូល Roblox Username របស់អ្នក",
+                                   "ឧ. <code>username123</code>"),
+                              reply_markup=kb([[("❌ បោះបង់", f"p:{pid}", "danger")]]))
+    await state.set_state(None)
+    await m.answer(card("🧾 បញ្ជាក់ការទិញ",
+                        f"📦 {esc(p['name'])} × <b>{quantity}</b>",
+                        f"💵 តម្លៃមួយ: {usd(p['price'])}",
+                        f"🧾 តម្លៃសរុប: <b>{usd(total)}</b>",
+                        f"💰 សមតុល្យ: {usd(balance)}"),
+                   reply_markup=kb([[("✅ បញ្ជាក់", f"buyok:{pid}:{quantity}", "success"),
+                                     ("❌ បោះបង់", f"p:{pid}", "danger")]]))
+
+
+@shop_router.callback_query(F.data.startswith("buyuser:"))
+async def buy_user_again(cq: CallbackQuery, state: FSMContext):
+    _, raw_pid, raw_qty = cq.data.split(":", 2)
+    pid, quantity = int(raw_pid), int(raw_qty)
+    p = db("SELECT * FROM products WHERE id=?", (pid,), one=True)
+    if not p or not p["check_mode"] or quantity < 1 or quantity > 999:
+        return await ack(cq, "រកមិនឃើញផលិតផល")
+    await state.clear()
+    await state.set_state(Buy.user)
+    await state.update_data(pid=pid, qty=quantity)
+    total = round(float(p["price"]) * quantity, 2)
+    await show(cq, card("🎮 Roblox Username",
+                        f"📦 {esc(p['name'])} × <b>{quantity}</b>",
+                        f"🧾 តម្លៃសរុប: <b>{usd(total)}</b>",
+                        "",
+                        "សូមបញ្ចូល Roblox Username របស់អ្នក",
+                        "ឧ. <code>username123</code>"),
+               kb([[("❌ បោះបង់", f"p:{pid}", "danger")]]))
 
 
 @shop_router.message(Buy.user)
 async def buy_user(m: Message, state: FSMContext):
-    pid = (await state.get_data()).get("pid")
+    data = await state.get_data()
+    pid = data.get("pid")
+    quantity = int(data.get("qty") or 1)
     p = db("SELECT * FROM products WHERE id=?", (pid,), one=True) if pid else None
     if not p or not p["check_mode"]:
         await state.clear()
@@ -1456,13 +1550,23 @@ async def buy_user(m: Message, state: FSMContext):
     if not info:
         return await m.answer("❌ រកមិនឃើញ Username នេះ — សូមពិនិត្យអក្ខរាវិរុទ្ធ ហើយផ្ញើម្តងទៀត")
     await state.set_state(None)
-    await state.update_data(pid=pid, target=f"{info['display']} (@{info['name']})", target_id=str(info["id"]))
+    await state.update_data(pid=pid, qty=quantity,
+                            target=f"{info['display']} (@{info['name']})",
+                            target_id=str(info["id"]))
     u = db("SELECT balance FROM users WHERE id=?", (m.from_user.id,), one=True)
-    cap = card("✅ រកឃើញគណនី Roblox", f"👤 <b>{esc(info['display'])}</b> (@{esc(info['name'])})",
-               f"🆔 ID: <code>{info['id']}</code>", "", f"📦 {esc(p['name'])}", f"💵 តម្លៃ: <b>{usd(p['price'])}</b>",
-               f"💰 សមតុល្យ: {usd(u['balance'] if u else 0)}")
-    mk = kb([[("✅ បញ្ជាក់ & ទិញ", f"buyc:{pid}", "success")],
-             [("✏️ ប្តូរ Username", f"buy:{pid}"), ("❌ បោះបង់", f"p:{pid}", "danger")]])
+    balance = float(u["balance"]) if u else 0
+    total = round(float(p["price"]) * quantity, 2)
+    cap = card("✅ រកឃើញគណនី Roblox",
+               f"👤 <b>{esc(info['display'])}</b> (@{esc(info['name'])})",
+               f"🆔 ID: <code>{info['id']}</code>",
+               "",
+               f"📦 {esc(p['name'])} × <b>{quantity}</b>",
+               f"💵 តម្លៃមួយ: {usd(p['price'])}",
+               f"🧾 តម្លៃសរុប: <b>{usd(total)}</b>",
+               f"💰 សមតុល្យ: {usd(balance)}")
+    mk = kb([[("✅ បញ្ជាក់ & ទិញ", f"buyc:{pid}:{quantity}", "success")],
+             [("✏️ ប្តូរ Username", f"buyuser:{pid}:{quantity}"),
+              ("❌ បោះបង់", f"p:{pid}", "danger")]])
     if info["avatar"]:
         try:
             return await m.answer_photo(info["avatar"], caption=cap, reply_markup=mk)
@@ -1471,46 +1575,63 @@ async def buy_user(m: Message, state: FSMContext):
     await m.answer(cap, reply_markup=mk)
 
 
-async def finish_buy(cq: CallbackQuery, state: FSMContext, pid, target=None, target_id=None):
+async def finish_buy(cq: CallbackQuery, state: FSMContext, pid, quantity=1, target=None, target_id=None):
     if get("shop_open", "1") != "1":
         return await ack(cq, "🔒 ហាងបិទ", show_alert=True)
     touch(cq.from_user)
-    st, content, oid = buy(cq.from_user.id, pid, target, target_id)
+    st, content, oid = buy(cq.from_user.id, pid, quantity, target, target_id)
     if st == "nomoney":
         return await ack(cq, "❌ សមតុល្យមិនគ្រប់គ្រាន់ — សូមបញ្ចូលទឹកប្រាក់", show_alert=True)
     if st == "nostock":
-        return await ack(cq, "❌ អស់ស្តុក", show_alert=True)
+        return await ack(cq, "❌ ស្តុកមិនគ្រប់ចំនួន", show_alert=True)
+    if st == "badquantity":
+        return await ack(cq, "❌ ចំនួនមិនត្រឹមត្រូវ", show_alert=True)
     await state.clear()
     tgt = [f"🎮 {esc(target)}"] if target else []
-    if not content and db("SELECT status FROM orders WHERE id=?", (oid,), one=True)["status"] == "pending":
-        await show(cq, card(f"⏳ ការបញ្ជាទិញ #{oid}", f"🆔 Order ID: <code>{order_ref(oid)}</code>",
-                            f"📦 {esc(db('SELECT product FROM orders WHERE id=?', (oid,), one=True)['product'])}",
-                            *tgt, "", "Admin នឹងបញ្ជូនជូនឆាប់ៗ", "អ្នកនឹងទទួលបានសារជូនដំណឹងនៅពេលរួចរាល់ 🔔"),
+    order = db("SELECT product,price,qty,status FROM orders WHERE id=?", (oid,), one=True)
+    quantity_line = f"🔢 ចំនួន: <b>{int(order['qty'] or 1)}</b>"
+    total_line = f"🧾 តម្លៃសរុប: <b>{usd(order['price'])}</b>"
+    if not content and order["status"] == "pending":
+        await show(cq, card(f"⏳ ការបញ្ជាទិញ #{oid}",
+                            f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+                            f"📦 {esc(order['product'])}",
+                            quantity_line, total_line, *tgt, "",
+                            "Admin នឹងបញ្ជូនជូនឆាប់ៗ",
+                            "អ្នកនឹងទទួលបានសារជូនដំណឹងនៅពេលរួចរាល់ 🔔"),
                    kb([[("💬 Chat", f"oc:{oid}")], [("🛒 ទិញបន្ត", "cats")]]))
     else:
-        await show(cq, card("✅ ទិញជោគជ័យ!", f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+        await show(cq, card("✅ ទិញជោគជ័យ!",
+                            f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+                            f"📦 {esc(order['product'])}",
+                            quantity_line, total_line,
                             f"<code>{esc(content)}</code>", *tgt, "",
-                            "📥 រក្សាទុកក្នុង 🏪 ការបញ្ជាទិញ", ST_LABEL["delivered"]),
+                            "📥 រក្សាទុកក្នុង 🏪 ការបញ្ជាទិញ",
+                            ST_LABEL["delivered"]),
                    kb([[("💬 Chat Admin", "live")], [("🛒 ទិញបន្ត", "cats")]]))
     bg(notify_order(oid, pid))
 
 
 @shop_router.callback_query(F.data.startswith("buyok:"))
 async def buy_ok(cq: CallbackQuery, state: FSMContext):
-    pid = int(cq.data[6:])
+    parts = cq.data.split(":")
+    pid = int(parts[1])
+    quantity = int(parts[2]) if len(parts) > 2 else 1
     p = db("SELECT check_mode FROM products WHERE id=?", (pid,), one=True)
-    if p and p["check_mode"]:      # username products can only be bought through the check step
+    if p and p["check_mode"]:
         return await ack(cq, "សូមបញ្ចូល Username ម្តងទៀត", show_alert=True)
-    await finish_buy(cq, state, pid)
+    await finish_buy(cq, state, pid, quantity)
 
 
 @shop_router.callback_query(F.data.startswith("buyc:"))
 async def buy_checked(cq: CallbackQuery, state: FSMContext):
-    pid, d = int(cq.data[5:]), await state.get_data()
-    if d.get("pid") != pid or not d.get("target_id"):
+    parts = cq.data.split(":")
+    pid = int(parts[1])
+    quantity = int(parts[2]) if len(parts) > 2 else 1
+    data = await state.get_data()
+    if (data.get("pid") != pid or int(data.get("qty") or 1) != quantity
+            or not data.get("target_id")):
         return await ack(cq, "សូមបញ្ចូល Username ម្តងទៀត", show_alert=True)
-    await finish_buy(cq, state, pid, d["target"], d["target_id"])
-
+    await finish_buy(cq, state, pid, quantity, data["target"], data["target_id"])
 
 def _own_order(cq, oid):
     return db("SELECT * FROM orders WHERE id=? AND user_id=?", (oid, cq.from_user.id), one=True)
@@ -1810,7 +1931,7 @@ def view_orders(page=0):
              "ចុចលើ order ដើម្បីមើលព័ត៌មាន និងកែ status។",
              "⏳ waiting · 📦 delivered · ✅ received · ⚠️ problem"]
     btns = [[(f"{ST_ICON[o_status(o)]} #{o['id']} · {order_ref(o['id'])} · "
-              f"{str(o['product'])[:18]} · {usd(o['price'])}",
+              f"{str(o['product'])[:18]} ×{int(o['qty'] or 1)} · {usd(o['price'])}",
               f"a:oview:{o['id']}:{page}")] for o in rows]
     nav = []
     if page > 0:
@@ -1835,7 +1956,10 @@ def view_order(q, page=0):
     if not o:
         return None
     lines = [f"🆔 Order ID: <code>{order_ref(oid)}</code>",
-             f"📦 {esc(o['product'])} · {usd(o['price'])}", ST_LABEL[o_status(o)],
+             f"📦 {esc(o['product'])}",
+             f"🔢 Quantity: <b>{int(o['qty'] or 1)}</b>",
+             f"💵 Total: <b>{usd(o['price'])}</b>",
+             ST_LABEL[o_status(o)],
              f"👤 {who_parts(o['user_id'], o['name'], o['username'])}",
              f"🕒 {esc((o['created'] or '')[:16])}"]
     if o["target"]:
