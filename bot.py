@@ -2215,8 +2215,7 @@ async def adm_input(m: Message, state: FSMContext):
             try:
                 await m.bot.send_message(uid,
                     card("💬 Live Chat", "Admin ចាប់ផ្ដើមជជែកផ្ទាល់ជាមួយអ្នក។",
-                         "ផ្ញើសារមកទីនេះ ដើម្បីឆ្លើយតប។"),
-                    reply_markup=kb([[("❌ End Chat", "cl:end")]]))
+                         "ផ្ញើសារមកទីនេះ ដើម្បីឆ្លើយតប។"))
             except Exception:
                 SUPPORT.discard(uid)
                 return await m.answer("❌ មិនអាចផ្ញើសារទៅអតិថិជនបានទេ។ ពិនិត្យ ID ហើយឱ្យគាត់ /start bot មុន។")
@@ -2373,20 +2372,6 @@ async def admin_live_end(cq: CallbackQuery, state: FSMContext):
     await ack(cq, "Chat ended")
 
 
-@support_router.callback_query(F.data == "cl:end")
-async def customer_live_end(cq: CallbackQuery):
-    uid = cq.from_user.id
-    if uid not in SUPPORT:
-        return await ack(cq, "Chat already ended")
-    await close_customer_live_chat(uid, cq.bot, "✅ អ្នកបានបញ្ចប់ Live Chat។")
-    for adm in ADMINS:
-        try:
-            await cq.bot.send_message(adm, f"អតិថិជនបានបញ្ចប់ Live Chat: {who_id(uid)}")
-        except Exception:
-            pass
-    await ack(cq, "Chat ended")
-
-
 @support_router.callback_query(F.data.startswith("al:"), IS_ADMIN)
 async def admin_live_open(cq: CallbackQuery, state: FSMContext):
     uid = int(cq.data[3:])
@@ -2448,7 +2433,7 @@ async def admin_live_send(m: Message, state: FSMContext):
         await state.clear()
         return await m.answer("ℹ️ អតិថិជនបានបញ្ចប់ Live Chat ហើយ។")
     try:
-        await m.copy_to(uid, reply_markup=kb([[("❌ End Chat", "cl:end")]]))
+        await m.copy_to(uid)
         await m.answer("✅ បានផ្ញើ។ អ្នកអាចសរសេរសារបន្ត ឬចុច End Chat។",
                        reply_markup=kb([[("❌ End Chat", "ale:end")]]))
     except Exception:
