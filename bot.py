@@ -122,6 +122,14 @@ def init_db():
             created TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS deposits(id INTEGER PRIMARY KEY, user_id INTEGER, amount REAL, status TEXT DEFAULT 'pending', created TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS broadcasts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT DEFAULT CURRENT_TIMESTAMP,
+            preview TEXT DEFAULT '', recipients INTEGER DEFAULT 0, sent INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS broadcast_copies(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, broadcast_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+            created TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE INDEX IF NOT EXISTS idx_broadcast_copies_batch ON broadcast_copies(broadcast_id);
         """)
         for sql in ("ALTER TABLE categories ADD COLUMN pic_mode TEXT DEFAULT 'same'",
                     "ALTER TABLE products ADD COLUMN active INTEGER DEFAULT 1",
@@ -1902,6 +1910,58 @@ def find_deposit(q):
     return view_deposit(int(raw), 0, "all")
 
 
+def view_broadcasts(page=0):
+    total = db("SELECT COUNT(*) c FROM broadcasts")[0]["c"]
+    page_size = 6
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(int(page or 0), pages - 1))
+    rows = db("SELECT b.*, COUNT(c.id) remaining FROM broadcasts b "
+              "LEFT JOIN broadcast_copies c ON c.broadcast_id=b.id "
+              "GROUP BY b.id ORDER BY b.id DESC LIMIT ? OFFSET ?", (page_size, page * page_size))
+    lines = [f"Broadcasts: <b>{total}</b> · Page <b>{page + 1}/{pages}</b>",
+             "ចុចសារមួយដើម្បីមើលចំនួនអ្នកទទួល និងលុបច្បាប់ចម្លងដែលបានផ្ញើ។"]
+    btns = []
+    for b in rows:
+        preview = re.sub(r"\s+", " ", str(b["preview"] or "")).strip()[:17]
+        sent = max(int(b["sent"] or 0), int(b["remaining"] or 0))
+        btns.append([(f"📢 #{b['id']} · {sent}/{b['recipients']} · "
+                      f"{(b['created'] or '')[:10]} · {preview}",
+                      f"a:bview:{b['id']}:{page}")])
+    if not rows:
+        lines.append("មិនទាន់មាន broadcast ទេ។")
+    nav = []
+    if page > 0:
+        nav.append(("⬅️ Newer", f"a:bpg:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(("Older ➡️", f"a:bpg:{page + 1}"))
+    if nav:
+        btns.append(nav)
+    btns += [[("⬅️ Back", "a:panel")]]
+    return card("📢 Broadcast History", *lines), kb(btns)
+
+
+def view_broadcast(bid, page=0):
+    b = db("SELECT * FROM broadcasts WHERE id=?", (int(bid),), one=True)
+    if not b:
+        return None
+    remaining = db("SELECT COUNT(*) c FROM broadcast_copies WHERE broadcast_id=?", (int(bid),))[0]["c"]
+    total_sent = max(int(b["sent"] or 0), int(remaining))
+    deleted = max(0, total_sent - int(remaining))
+    preview = str(b["preview"] or "")[:700]
+    lines = [f"🕒 Sent: {esc((b['created'] or '—')[:16])}",
+             f"👥 Recipients: <b>{b['recipients']}</b> · ✅ Delivered: <b>{total_sent}</b>",
+             f"🗑 Deleted: <b>{deleted}</b> · Still in chats: <b>{remaining}</b>",
+             "", "<b>Message preview</b>", esc(preview or "(no text / media)"),
+             "", "Telegram permits deletion of bot-sent messages for 48 hours."]
+    btns = []
+    if remaining:
+        btns.append([("🗑 Delete from recipients", f"a:bcdelete:{bid}:{page}", "danger")])
+    else:
+        lines.append("\n✅ មិនមានច្បាប់ចម្លងនៅសល់សម្រាប់លុបទេ។")
+    btns.append([("⬅️ Broadcast History", f"a:bpg:{page}")])
+    return card(f"📢 Broadcast #{bid}", *lines), kb(btns)
+
+
 def view_users(page=0):
     n, bal = (lambda r: (r["c"], r["s"]))(db("SELECT COUNT(*) c, COALESCE(SUM(balance),0) s FROM users")[0])
     page_size = 8
@@ -2034,7 +2094,8 @@ async def admin_menu_action(m: Message, state: FSMContext):
     elif action == "📢 Broadcast":
         await state.set_state(Adm.wait)
         await state.update_data(act="bc")
-        await m.answer(ASK["bc"] + "\n\n/cancel", reply_markup=admin_kb())
+        await m.answer(ASK["bc"] + "\n\n/cancel",
+                       reply_markup=kb([[("🗂 Broadcast History / Delete", "a:bch")]]))
     elif action == "📊 Stats":
         u = db("SELECT COUNT(*) c FROM users")[0]["c"]
         o = db("SELECT COUNT(*) c, COALESCE(SUM(price),0) s FROM orders")[0]
@@ -2074,12 +2135,51 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
     if act == "pic":
         arg = p[3]
     i = int(arg) if arg and arg.lstrip("-").isdigit() else None
-    live_uid = (await state.get_data()).get("live_uid")
+    callback_state = await state.get_data()
+    live_uid = callback_state.get("live_uid")
     await state.clear()
     if live_uid:
         await close_customer_live_chat(int(live_uid), cq.bot, "✅ Admin បានបញ្ចប់ Live Chat។")
 
-    if act == "panel":
+    if act == "bcsend":
+        if callback_state.get("act") != "bc_confirm":
+            return await ack(cq, "No broadcast draft to send", show_alert=True)
+        source_chat = callback_state.get("bc_chat_id")
+        source_message = callback_state.get("bc_message_id")
+        preview = callback_state.get("bc_preview", "")
+        users = db("SELECT id FROM users")
+        bid = run("INSERT INTO broadcasts(preview,recipients,sent) VALUES(?,?,0)",
+                  (preview, len(users)))
+        await ack(cq, "📢 Broadcast started")
+        try:
+            await cq.message.edit_text(f"📢 កំពុងផ្ញើ Broadcast #{bid} ទៅ {len(users)} នាក់…")
+        except Exception:
+            pass
+        sent, failed = 0, 0
+        for user in users:
+            try:
+                result = await cq.bot.copy_message(chat_id=user["id"], from_chat_id=source_chat,
+                                                   message_id=source_message)
+                run("INSERT INTO broadcast_copies(broadcast_id,user_id,message_id) VALUES(?,?,?)",
+                    (bid, user["id"], result.message_id))
+                run("UPDATE broadcasts SET sent=sent+1 WHERE id=?", (bid,))
+                sent += 1
+            except Exception as e:
+                failed += 1
+                logging.info("broadcast copy failed for user %s: %s", user["id"], e)
+            await asyncio.sleep(0.05)
+        summary = card(f"📢 Broadcast #{bid} complete",
+                       f"✅ Sent: <b>{sent}</b>",
+                       f"⚠️ Failed: <b>{failed}</b>",
+                       "បើសារខុស អាចចូល History ដើម្បីលុបច្បាប់ចម្លងក្នុងរយៈពេល 48 ម៉ោង។")
+        markup = kb([[("🗂 View / Delete", f"a:bview:{bid}:0")],
+                     [("📢 Broadcast History", "a:bch")]])
+        try:
+            await cq.message.edit_text(summary, reply_markup=markup)
+        except Exception:
+            await cq.bot.send_message(cq.from_user.id, summary, reply_markup=markup)
+        return
+    elif act == "panel":
         t, k = panel()
         await show(cq, t, k)
     elif act == "cats":
@@ -2186,6 +2286,70 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
         await show(cq, *view_order(str(i), page))
     elif act == "deps":
         await show(cq, *view_deps())
+    elif act == "bch":
+        await show(cq, *view_broadcasts())
+    elif act == "bpg":
+        await show(cq, *view_broadcasts(i or 0))
+    elif act == "bview":
+        page = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
+        found = view_broadcast(i, page)
+        if not found:
+            return await ack(cq, "Broadcast not found", show_alert=True)
+        await show(cq, *found)
+    elif act == "bcdelete":
+        page = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
+        found = view_broadcast(i, page)
+        if not found:
+            return await ack(cq, "Broadcast not found", show_alert=True)
+        await show(cq, card(f"🗑 Delete broadcast #{i}?",
+                            "This removes the bot-sent copies from recipients' private chats.",
+                            "Telegram only allows this within 48 hours."),
+                   kb([[("🗑 Yes, delete", f"a:bcdeleteok:{i}:{page}", "danger")],
+                       [("⬅️ Back", f"a:bview:{i}:{page}")]]))
+    elif act == "bcdeleteok":
+        page = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
+        batch = db("SELECT id FROM broadcasts WHERE id=?", (i,), one=True)
+        if not batch:
+            return await ack(cq, "Broadcast not found", show_alert=True)
+        copies = db("SELECT id, user_id, message_id FROM broadcast_copies "
+                    "WHERE broadcast_id=? ORDER BY id", (i,))
+        await ack(cq, "🗑 Deleting broadcast copies…")
+        try:
+            await cq.message.edit_text(f"🗑 កំពុងលុបច្បាប់ចម្លងរបស់ Broadcast #{i}…")
+        except Exception:
+            pass
+        deleted_now = failed = 0
+        for copy in copies:
+            try:
+                await cq.bot.delete_message(chat_id=copy["user_id"], message_id=copy["message_id"])
+                run("DELETE FROM broadcast_copies WHERE id=?", (copy["id"],))
+                deleted_now += 1
+            except Exception as e:
+                failed += 1
+                logging.info("could not delete broadcast copy %s for user %s: %s",
+                             copy["message_id"], copy["user_id"], e)
+            await asyncio.sleep(0.05)
+        found = view_broadcast(i, page)
+        if found:
+            detail, markup = found
+            result = card("🗑 Broadcast deletion",
+                          f"✅ Deleted now: <b>{deleted_now}</b>",
+                          f"⚠️ Could not delete: <b>{failed}</b>",
+                          "ច្បាប់ចម្លងដែលមិនអាចលុបបាន អាចលើស 48 ម៉ោង ឬអ្នកទទួលមិនអាចចូលបាន។",
+                          "", detail)
+            try:
+                await cq.message.edit_text(result, reply_markup=markup)
+            except Exception:
+                await cq.bot.send_message(cq.from_user.id, result, reply_markup=markup)
+        return
+    elif act == "bcedit":
+        await state.set_state(Adm.wait)
+        await state.update_data(act="bc")
+        await show(cq, ASK["bc"] + "\n\n/cancel",
+                   kb([[("🗂 Broadcast History", "a:bch")]]))
+    elif act == "bccancel":
+        await show(cq, "❌ Broadcast draft cancelled.",
+                   kb([[("🗂 Broadcast History", "a:bch")], [("⬅️ Admin Panel", "a:panel")]]))
     elif act == "dpg":
         status = p[3] if len(p) > 3 else "all"
         await show(cq, *view_deps(i or 0, status))
@@ -2489,14 +2653,18 @@ async def adm_input(m: Message, state: FSMContext):
                 raise ValueError("text")
             put(i, html_t)
         elif act == "bc":
-            ok = 0
-            for u in db("SELECT id FROM users"):
-                try:
-                    await m.copy_to(u["id"]); ok += 1
-                except Exception:
-                    pass
-                await asyncio.sleep(0.05)
-            msg = f"📢 ផ្ញើបាន {ok} នាក់"
+            preview = (m.text or m.caption or f"[{m.content_type}]").strip()
+            await state.update_data(act="bc_confirm", bc_chat_id=m.chat.id,
+                                    bc_message_id=m.message_id, bc_preview=preview[:700])
+            recipients = db("SELECT COUNT(*) c FROM users")[0]["c"]
+            return await m.answer(
+                card("📢 Broadcast preview",
+                     "ពិនិត្យសារដែលអ្នកទើបផ្ញើនៅខាងលើ។",
+                     f"👥 Recipients: <b>{recipients}</b>",
+                     "ចុច Confirm ដើម្បីផ្ញើទៅភ្ញៀវទាំងអស់។ បើសរសេរខុស ចុច Edit ឬ Cancel។"),
+                reply_markup=kb([[("✅ Confirm send", "a:bcsend", "success")],
+                                 [("✏️ Edit", "a:bcedit"), ("❌ Cancel", "a:bccancel")],
+                                 [("🗂 Broadcast History", "a:bch")]]))
     except TelegramBadRequest as e:
         logging.exception("Telegram rejected admin input (act=%s)", act)
         return await m.answer(f"❌ Telegram មិនអនុញ្ញាតការកែនេះទេ: <code>{esc(str(e)[:250])}</code>\nសាកម្ដងទៀត ឬ /cancel")
