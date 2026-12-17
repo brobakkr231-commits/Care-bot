@@ -84,6 +84,7 @@ class Buy(StatesGroup):
 class Adm(StatesGroup):
     wait = State()
     reply = State()
+    live = State()
     emoji = State()
 
 
@@ -378,10 +379,24 @@ def cats_kb():
     return kb(rows or [[("(គ្មានប្រភេទ)", "noop")]])
 
 
+async def close_customer_live_chat(uid: int, bot: Bot, notice: str):
+    SUPPORT.discard(uid)
+    SUPPORT_CTX.pop(uid, None)
+    try:
+        await bot.send_message(uid, notice)
+    except Exception:
+        pass
+
+
 async def reset(m: Message, state: FSMContext):
+    live_uid = None
+    if m.from_user.id in ADMINS:
+        live_uid = (await state.get_data()).get("live_uid")
     SUPPORT.discard(m.from_user.id)
     SUPPORT_CTX.pop(m.from_user.id, None)
     await state.clear()
+    if live_uid:
+        await close_customer_live_chat(int(live_uid), m.bot, "✅ Admin បានបញ្ចប់ Live Chat។")
     touch(m.from_user)
 
 
@@ -1612,6 +1627,7 @@ ASK = {"qr": "💳 Send the payment QR photo (or - to remove)",
        "admadd": "👮 Send the new admin's Telegram ID (they must have started the bot)",
        "ufind": "🔎 Send a user ID or @username",
        "ofind": "🔎 Send Order ID (e.g. <code>3</code>, <code>#3</code>, or <code>CS-000003</code>)",
+       "clive": "💬 ផ្ញើ Telegram ID ឬ @username របស់អតិថិជន (គាត់ត្រូវធ្លាប់ចុច /start ជាមួយ bot នេះ)",
        "catnew": "➕ ផ្ញើឈ្មោះប្រភេទថ្មី", "ren": "✏️ ផ្ញើឈ្មោះថ្មី", "ico": "😀 ផ្ញើ emoji icon",
        "ban": "🖼 ផ្ញើរូប banner (ឬ - ដើម្បីលុប)", "note": "📌 ផ្ញើ Note under ID (ឬ - ដើម្បីលុប)",
        "pban": "🖼 ផ្ញើរូបភាពផលិតផល (ឬ - ដើម្បីលុប)",
@@ -1638,6 +1654,7 @@ def panel():
         [("📂 Categories", "a:cats"), ("🧾 Orders", "a:ords")],
         [("💲 Deposits", "a:deps"), ("👥 Users", "a:usrs")],
         [("📢 Broadcast", "a:bc"), ("📊 Stats", "a:stats")],
+        [("💬 Chat Customer", "a:clive")],
         [("🔓 Shop: OPEN" if op else "🔒 Shop: CLOSED", "a:toggle"), ("⚙️ Settings", "a:cfg")],
         [("🤖 Bot Profile", "a:bprof")],
         [("✨ Premium Emoji: ON", "a:pe", "success") if PE_ON else ("✨ Premium Emoji: OFF", "a:pe")]])
@@ -1871,7 +1888,10 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
     if act == "pic":
         arg = p[3]
     i = int(arg) if arg and arg.lstrip("-").isdigit() else None
+    live_uid = (await state.get_data()).get("live_uid")
     await state.clear()
+    if live_uid:
+        await close_customer_live_chat(int(live_uid), cq.bot, "✅ Admin បានបញ្ចប់ Live Chat។")
 
     if act == "panel":
         t, k = panel()
@@ -2181,6 +2201,31 @@ async def adm_input(m: Message, state: FSMContext):
             msg, markup = found
             await state.clear()
             return await m.answer(msg, reply_markup=markup)
+        elif act == "clive":
+            q = t.strip().lstrip("@")
+            if q.isdigit():
+                customer = db("SELECT * FROM users WHERE id=?", (int(q),), one=True)
+            else:
+                customer = db("SELECT * FROM users WHERE LOWER(username)=LOWER(?)", (q,), one=True)
+            if not customer:
+                return await m.answer("❌ រកអតិថិជនមិនឃើញទេ។ សូមផ្ញើ Telegram ID ឬ @username ម្ដងទៀត។ /cancel")
+            uid = int(customer["id"])
+            SUPPORT.add(uid)
+            SUPPORT_CTX.pop(uid, None)
+            try:
+                await m.bot.send_message(uid,
+                    card("💬 Live Chat", "Admin ចាប់ផ្ដើមជជែកផ្ទាល់ជាមួយអ្នក។",
+                         "ផ្ញើសារមកទីនេះ ដើម្បីឆ្លើយតប។"),
+                    reply_markup=kb([[("❌ End Chat", "cl:end")]]))
+            except Exception:
+                SUPPORT.discard(uid)
+                return await m.answer("❌ មិនអាចផ្ញើសារទៅអតិថិជនបានទេ។ ពិនិត្យ ID ហើយឱ្យគាត់ /start bot មុន។")
+            await state.set_state(Adm.live)
+            await state.update_data(uid=uid, live_uid=uid)
+            return await m.answer(
+                card("💬 Live Chat", f"ជជែកជាមួយ {who_parts(uid, customer['name'], customer['username'])}",
+                     "សរសេរសារបន្ទាប់នៅទីនេះ។ សាររបស់អតិថិជននឹងបញ្ជូនមក Admin ដោយស្វ័យប្រវត្តិ។"),
+                reply_markup=kb([[("❌ End Chat", "ale:end")]]))
         elif act == "set":
             html_t = (m.html_text or "").strip()
             if not html_t:
@@ -2314,9 +2359,62 @@ async def emoji_auto(m: Message):
 support_router = Router()
 
 
+@support_router.callback_query(F.data == "ale:end", IS_ADMIN)
+async def admin_live_end(cq: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    uid = data.get("live_uid")
+    await state.clear()
+    if uid:
+        await close_customer_live_chat(int(uid), cq.bot, "✅ Admin បានបញ្ចប់ Live Chat។")
+    try:
+        await cq.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await ack(cq, "Chat ended")
+
+
+@support_router.callback_query(F.data == "cl:end")
+async def customer_live_end(cq: CallbackQuery):
+    uid = cq.from_user.id
+    if uid not in SUPPORT:
+        return await ack(cq, "Chat already ended")
+    await close_customer_live_chat(uid, cq.bot, "✅ អ្នកបានបញ្ចប់ Live Chat។")
+    for adm in ADMINS:
+        try:
+            await cq.bot.send_message(adm, f"អតិថិជនបានបញ្ចប់ Live Chat: {who_id(uid)}")
+        except Exception:
+            pass
+    await ack(cq, "Chat ended")
+
+
+@support_router.callback_query(F.data.startswith("al:"), IS_ADMIN)
+async def admin_live_open(cq: CallbackQuery, state: FSMContext):
+    uid = int(cq.data[3:])
+    customer = db("SELECT id, name, username FROM users WHERE id=?", (uid,), one=True)
+    if not customer:
+        return await ack(cq, "Customer not found", show_alert=True)
+    previous = (await state.get_data()).get("live_uid")
+    await state.clear()
+    if previous and int(previous) != uid and int(previous) in SUPPORT:
+        await close_customer_live_chat(int(previous), cq.bot, "✅ Admin បានបញ្ចប់ Live Chat។")
+    SUPPORT.add(uid)
+    await state.set_state(Adm.live)
+    await state.update_data(uid=uid, live_uid=uid)
+    await cq.bot.send_message(
+        cq.from_user.id,
+        card("💬 Live Chat", f"ជជែកជាមួយ {who_parts(uid, customer['name'], customer['username'])}",
+             "សរសេរសារបន្ទាប់នៅទីនេះ។ សាររបស់អតិថិជននឹងបញ្ជូនមក Admin ដោយស្វ័យប្រវត្តិ។"),
+        reply_markup=kb([[("❌ End Chat", "ale:end")]]))
+    await ack(cq, "Live Chat opened")
+
+
 @support_router.callback_query(F.data.startswith("sr:"), IS_ADMIN)
 async def sup_reply(cq: CallbackQuery, state: FSMContext):
     uid, _, oid = cq.data[3:].partition(":")
+    previous = (await state.get_data()).get("live_uid")
+    await state.clear()
+    if previous and int(previous) in SUPPORT:
+        await close_customer_live_chat(int(previous), cq.bot, "✅ Admin បានបញ្ចប់ Live Chat។")
     await state.set_state(Adm.reply)
     await state.update_data(uid=int(uid), oid=int(oid) if oid.isdigit() else None)
     await cq.bot.send_message(cq.from_user.id, "↩️ សរសេរចម្លើយ (/cancel បោះបង់)")
@@ -2339,6 +2437,24 @@ async def sup_end(cq: CallbackQuery):
     await ack(cq, "Chat ended")
 
 
+@support_router.message(Adm.live, IS_ADMIN)
+async def admin_live_send(m: Message, state: FSMContext):
+    data = await state.get_data()
+    uid = int(data.get("live_uid") or 0)
+    if not uid:
+        await state.clear()
+        return await m.answer("❌ មិនមាន Live Chat កំពុងបើកទេ។")
+    if uid not in SUPPORT:
+        await state.clear()
+        return await m.answer("ℹ️ អតិថិជនបានបញ្ចប់ Live Chat ហើយ។")
+    try:
+        await m.copy_to(uid, reply_markup=kb([[("❌ End Chat", "cl:end")]]))
+        await m.answer("✅ បានផ្ញើ។ អ្នកអាចសរសេរសារបន្ត ឬចុច End Chat។",
+                       reply_markup=kb([[("❌ End Chat", "ale:end")]]))
+    except Exception:
+        await m.answer("❌ ផ្ញើសារទៅអតិថិជនមិនបានទេ។")
+
+
 @support_router.message(Adm.reply, IS_ADMIN)
 async def sup_send(m: Message, state: FSMContext):
     d = await state.get_data()
@@ -2358,7 +2474,8 @@ async def sup_fwd(m: Message):
     ctx = SUPPORT_CTX.get(u.id)
     o = db("SELECT product FROM orders WHERE id=?", (ctx,), one=True) if ctx else None
     head = f"💬 {who(u)}" + (f"\n🧾 Order #{ctx} · {esc(o['product'])}" if o else "")
-    markup = kb([[("↩️ Reply", f"sr:{u.id}:{ctx}" if o else f"sr:{u.id}", "success"), ("❌ End chat", f"se:{u.id}", "danger")]])
+    markup = kb([[("↩️ Reply", f"sr:{u.id}:{ctx}" if o else f"sr:{u.id}", "success"),
+                  ("💬 Live Chat", f"al:{u.id}"), ("❌ End chat", f"se:{u.id}", "danger")]])
     if m.text:
         bg(notify("support", f"{head}\n\n{esc(m.text)}", admins=False))
     for adm in ADMINS:
