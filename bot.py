@@ -1107,7 +1107,8 @@ async def notify_order(oid, pid):
         manual = o_status(o) == "pending"
         mk = kb([([("✅ Delivered", f"od:{oid}", "success")] if manual else [])
                  + [("⚙️ Status", f"a:ost:{oid}"), ("💬 Chat", f"sr:{o['user_id']}")]])
-        await notify("order", card(f"🛒 New order #{oid}" + (" · ⏳ to deliver" if manual else ""), f"📦 {esc(o['product'])}",
+        await notify("order", card(f"🛒 New order #{oid}" + (" · ⏳ to deliver" if manual else ""),
+                                   f"🆔 Order ID: <code>{order_ref(oid)}</code>", f"📦 {esc(o['product'])}",
                                    f"💵 {usd(o['price'])}", f"👤 {who_id(o['user_id'])}") + tgt, markup=mk)
         if pid and not manual and stock_n(pid) == 0:
             await notify("stock", card("⚠️ Out of stock", f"📦 {esc(o['product'])}"))
@@ -1115,9 +1116,16 @@ async def notify_order(oid, pid):
         logging.exception("order notification failed")
 
 
+def order_ref(oid):
+    """Stable, easy-to-copy public reference for an internal order row ID."""
+    return f"CS-{int(oid):06d}"
+
+
 def order_line(o):
     """Customer-facing summary of an order (without the delivered content)."""
-    t = f"📦 <b>#{o['id']} · {esc(o['product'])}</b>\n💵 {usd(o['price'])} · {ST_LABEL[o_status(o)]}"
+    t = (f"📦 <b>#{o['id']} · {esc(o['product'])}</b>"
+         f"\n🆔 Order ID: <code>{order_ref(o['id'])}</code>"
+         f"\n💵 {usd(o['price'])} · {ST_LABEL[o_status(o)]}")
     if o["target"]:
         t += f"\n🎮 {esc(o['target'])}"
     return t
@@ -1133,12 +1141,13 @@ async def deliver_order(bot, oid):
     o = db("SELECT * FROM orders WHERE id=?", (oid,), one=True)
     try:
         await bot.send_message(o["user_id"],
-                               card(f"🧾 Order #{oid}", f"📦 {esc(o['product'])}", ST_LABEL["delivered"]),
+                               card(f"🧾 Order #{oid}", f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+                                    f"📦 {esc(o['product'])}", ST_LABEL["delivered"]),
                                reply_markup=kb([[("💬 Chat Admin", "live")]]))
     except Exception as e:
         logging.warning("cannot tell customer %s about order %s: %s", o["user_id"], oid, e)
-    bg(notify("delivered", card(f"📦 Order #{oid} delivered", f"📦 {esc(o['product'])}", f"👤 {who_id(o['user_id'])}"),
-              admins=False))
+    bg(notify("delivered", card(f"📦 Order #{oid} delivered", f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+                                f"📦 {esc(o['product'])}", f"👤 {who_id(o['user_id'])}"), admins=False))
     return o
 
 async def roblox_lookup(name):
@@ -1380,7 +1389,7 @@ async def buy_ask(cq: CallbackQuery, state: FSMContext):
         await state.set_state(Buy.user)
         await state.update_data(pid=p["id"])
         return await show(cq, card("🎮 Roblox Username", f"📦 {esc(p['name'])} · {usd(p['price'])}", "",
-                                   "សូមបញ្ចូល Roblox Username របស់អ្នក", "ឧ. <code>Gojozinto1</code>"),
+                                   "សូមបញ្ចូល Roblox Username របស់អ្នក", "ឧ. <code>username123</code>"),
                           kb([[("❌ បោះបង់", f"p:{p['id']}", "danger")]]))
     u = db("SELECT balance FROM users WHERE id=?", (cq.from_user.id,), one=True)
     await show(cq, card("🧾 បញ្ជាក់ការទិញ", f"📦 {esc(p['name'])}", f"💵 តម្លៃ: <b>{usd(p['price'])}</b>",
@@ -1430,11 +1439,13 @@ async def finish_buy(cq: CallbackQuery, state: FSMContext, pid, target=None, tar
     await state.clear()
     tgt = [f"🎮 {esc(target)}"] if target else []
     if not content and db("SELECT status FROM orders WHERE id=?", (oid,), one=True)["status"] == "pending":
-        await show(cq, card(f"⏳ ការបញ្ជាទិញ #{oid}", f"📦 {esc(db('SELECT product FROM orders WHERE id=?', (oid,), one=True)['product'])}",
+        await show(cq, card(f"⏳ ការបញ្ជាទិញ #{oid}", f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+                            f"📦 {esc(db('SELECT product FROM orders WHERE id=?', (oid,), one=True)['product'])}",
                             *tgt, "", "Admin នឹងបញ្ជូនជូនឆាប់ៗ", "អ្នកនឹងទទួលបានសារជូនដំណឹងនៅពេលរួចរាល់ 🔔"),
                    kb([[("💬 Chat", f"oc:{oid}")], [("🛒 ទិញបន្ត", "cats")]]))
     else:
-        await show(cq, card("✅ ទិញជោគជ័យ!", f"<code>{esc(content)}</code>", *tgt, "",
+        await show(cq, card("✅ ទិញជោគជ័យ!", f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+                            f"<code>{esc(content)}</code>", *tgt, "",
                             "📥 រក្សាទុកក្នុង 🏪 ការបញ្ជាទិញ", ST_LABEL["delivered"]),
                    kb([[("💬 Chat Admin", "live")], [("🛒 ទិញបន្ត", "cats")]]))
     bg(notify_order(oid, pid))
@@ -1496,7 +1507,8 @@ async def order_problem(cq: CallbackQuery, state: FSMContext):
     o = _own_order(cq, oid)
     if not o:
         return await ack(cq, "រកមិនឃើញ")
-    bg(notify("problem", card(f"⚠️ Customer reported an issue on Order #{oid}", f"📦 {esc(o['product'])}",
+    bg(notify("problem", card(f"⚠️ Customer reported an issue on Order #{oid}",
+                              f"🆔 Order ID: <code>{order_ref(oid)}</code>", f"📦 {esc(o['product'])}",
                               f"👤 {who(cq.from_user)}"),
               markup=kb([[("💬 Chat", f"sr:{cq.from_user.id}:{oid}")]])))
     await _open_order_chat(cq, state, oid, o, "⚠️ បានជូនដំណឹង Admin — សូមសរសេរសារ")
@@ -1599,6 +1611,7 @@ ASK = {"qr": "💳 Send the payment QR photo (or - to remove)",
                 "<code>@username</code> or numeric ID — or forward any message from the channel here.",
        "admadd": "👮 Send the new admin's Telegram ID (they must have started the bot)",
        "ufind": "🔎 Send a user ID or @username",
+       "ofind": "🔎 Send Order ID (e.g. <code>3</code>, <code>#3</code>, or <code>CS-000003</code>)",
        "catnew": "➕ ផ្ញើឈ្មោះប្រភេទថ្មី", "ren": "✏️ ផ្ញើឈ្មោះថ្មី", "ico": "😀 ផ្ញើ emoji icon",
        "ban": "🖼 ផ្ញើរូប banner (ឬ - ដើម្បីលុប)", "note": "📌 ផ្ញើ Note under ID (ឬ - ដើម្បីលុប)",
        "pban": "🖼 ផ្ញើរូបភាពផលិតផល (ឬ - ដើម្បីលុប)",
@@ -1721,7 +1734,8 @@ def view_dlang():
 def view_orders():
     rows = db("SELECT o.*, u.username, u.name FROM orders o LEFT JOIN users u ON u.id=o.user_id "
               "ORDER BY o.id DESC LIMIT 12")
-    lines = [f"{ST_ICON[o_status(o)]} <b>#{o['id']}</b> {esc(o['product'])} · {usd(o['price'])}\n"
+    lines = [f"{ST_ICON[o_status(o)]} <b>#{o['id']}</b> · <code>{order_ref(o['id'])}</code> "
+             f"{esc(o['product'])} · {usd(o['price'])}\n"
              f"      👤 {who_parts(o['user_id'], o['name'], o['username'])} · 🕒 {esc((o['created'] or '')[:16])}"
              + (f"\n      🎮 {esc(o['target'])} · ID <code>{esc(o['target_id'])}</code>" if o["target"] else "")
              for o in rows] or ["(no orders yet)"]
@@ -1729,7 +1743,30 @@ def view_orders():
     lines.append("⏳ waiting for delivery · 📦 delivered · ✅ received · ⚠️ problem")
     btns = [[(f"⚙️ Status #{o['id']}", f"a:ost:{o['id']}"),
              (f"💬 #{o['id']}", f"sr:{o['user_id']}:{o['id']}")] for o in rows]
-    return card("🧾 Orders", *lines), kb(btns + [[("⬅️ Panel", "a:panel")]])
+    return card("🧾 Orders", *lines), kb(btns + [[("🔎 Search Order ID", "a:ofind")],
+                                                   [("⬅️ Panel", "a:panel")]])
+
+
+def view_order(q):
+    raw = (q or "").strip().upper().replace(" ", "")
+    match = re.fullmatch(r"(?:#|CS-?)?0*(\d+)", raw)
+    if not match:
+        return None
+    oid = int(match.group(1))
+    o = db("SELECT o.*, u.username, u.name FROM orders o LEFT JOIN users u ON u.id=o.user_id "
+           "WHERE o.id=?", (oid,), one=True)
+    if not o:
+        return None
+    lines = [f"🆔 Order ID: <code>{order_ref(oid)}</code>",
+             f"📦 {esc(o['product'])} · {usd(o['price'])}", ST_LABEL[o_status(o)],
+             f"👤 {who_parts(o['user_id'], o['name'], o['username'])}",
+             f"🕒 {esc((o['created'] or '')[:16])}"]
+    if o["target"]:
+        lines.append(f"🎮 {esc(o['target'])} · Roblox ID <code>{esc(o['target_id'])}</code>")
+    rows = [[("⚙️ Status", f"a:ost:{oid}"), ("💬 Chat", f"sr:{o['user_id']}:{oid}")],
+            [("⬅️ Orders", "a:ords")]]
+    return card(f"🧾 Order #{oid}", *lines), kb(rows)
+
 
 def view_deps():
     rows = db("SELECT d.*, u.username, u.name FROM deposits d LEFT JOIN users u ON u.id=d.user_id "
@@ -1925,7 +1962,8 @@ async def admin_cb(cq: CallbackQuery, state: FSMContext):
         if previous != new_status:
             try:
                 await cq.bot.send_message(o["user_id"],
-                    card(f"🧾 Order #{i}", f"📦 {esc(o['product'])}", ST_LABEL[new_status]),
+                    card(f"🧾 Order #{i}", f"🆔 Order ID: <code>{order_ref(i)}</code>",
+                         f"📦 {esc(o['product'])}", ST_LABEL[new_status]),
                     reply_markup=kb([[("💬 Chat Admin", "live")]]))
             except Exception:
                 pass
@@ -2136,6 +2174,13 @@ async def adm_input(m: Message, state: FSMContext):
             if not found:
                 return await m.answer("❌ User not found (they must have started the bot). /cancel")
             msg, back = found, "a:usrs"
+        elif act == "ofind":
+            found = view_order(t)
+            if not found:
+                return await m.answer("❌ Order មិនឃើញទេ។ ផ្ញើ 3, #3 ឬ CS-000003 ដើម្បីស្វែងរកម្ដងទៀត។ /cancel")
+            msg, markup = found
+            await state.clear()
+            return await m.answer(msg, reply_markup=markup)
         elif act == "set":
             html_t = (m.html_text or "").strip()
             if not html_t:
